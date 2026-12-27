@@ -49,7 +49,12 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 withTimeoutOrNull(8_000L) {
                     BanchoStatsWidget.schedulePeriodicUpdates(appContext)
                     val settings = prefs.settingsFlow.first()
-                    if (settings.autoConnectOnBoot && settings.authMode != AuthMode.NONE) {
+                    val canConnectIrc = settings.authMode == AuthMode.IRC ||
+                        (settings.authMode == AuthMode.OAUTH_V2 && settings.hasIrcPassword)
+                    if (settings.autoConnectOnBoot &&
+                        canConnectIrc &&
+                        !settings.isExplicitlyDisconnected
+                    ) {
                         val started = ChatConnectionService.tryStart(appContext)
                         if (!started) {
                             // Android 12+/14+/15 background FGS launch restriction fallback
@@ -101,13 +106,13 @@ class BootSyncWorker(
             BootSyncEntryPoint::class.java
         )
         val settings = entryPoint.prefs().settingsFlow.first()
-        if (!settings.autoConnectOnBoot || settings.authMode == AuthMode.NONE) {
+        val canConnectIrc = settings.authMode == AuthMode.IRC ||
+            (settings.authMode == AuthMode.OAUTH_V2 && settings.hasIrcPassword)
+        if (!settings.autoConnectOnBoot || !canConnectIrc || settings.isExplicitlyDisconnected) {
             return Result.success()
         }
 
-        withTimeoutOrNull(15_000L) {
-            runCatching { entryPoint.chatRepository().reconnectIfAuthenticated() }
-        }
+        // Do not open a short-lived IRC socket without a foreground service; refresh widget/API state only.
         BanchoStatsWidget.enqueueImmediateRefresh(applicationContext)
         return Result.success()
     }

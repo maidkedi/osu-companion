@@ -11,8 +11,10 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -89,6 +91,7 @@ import com.osuchat.app.ui.components.OsuHairlineDivider
 import com.osuchat.app.ui.components.OsuInlineBanner
 import com.osuchat.app.ui.components.OsuSheetTopBar
 import com.osuchat.app.ui.components.PlayerAvatar
+import com.osuchat.app.ui.components.osuPressScale
 import com.osuchat.app.ui.theme.OsuMotion
 import com.osuchat.app.ui.theme.OsuRadius
 import com.osuchat.app.ui.theme.OsuSpacing
@@ -115,7 +118,7 @@ fun LoginScreen(
 
     var showIrcOnlyFallback by rememberSaveable { mutableStateOf(false) }
     var showIrcTutorialModal by rememberSaveable { mutableStateOf(false) }
-    var inAppOAuthUrl by remember { mutableStateOf<String?>(null) }
+    var inAppOAuthUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAttempt by rememberSaveable { mutableStateOf(AuthAttemptType.OAUTH_EXTERNAL) }
     var step2IrcPassword by remember { mutableStateOf("") }
     var ircUsername by rememberSaveable { mutableStateOf("") }
@@ -199,6 +202,7 @@ fun LoginScreen(
                 .consumeWindowInsets(padding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
+                .animateContentSize(OsuMotion.sizeSpec())
                 .padding(horizontal = OsuSpacing.lg, vertical = OsuSpacing.xxl),
             verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
         ) {
@@ -222,13 +226,6 @@ fun LoginScreen(
                     Text(
                         text = "osu! Companion",
                         style = MaterialTheme.typography.headlineSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Bancho IRC, multiplayer lobbies & stats",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -400,12 +397,6 @@ fun LoginScreen(
                             text = "Bancho IRC password",
                             style = MaterialTheme.typography.titleMedium
                         )
-                        Spacer(modifier = Modifier.height(OsuSpacing.xs))
-                        Text(
-                            text = "Required for live chat and DMs (Bancho legacy IRC uses unencrypted TCP on irc.ppy.sh:6667)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
 
                         Spacer(modifier = Modifier.height(OsuSpacing.md))
 
@@ -464,13 +455,16 @@ fun LoginScreen(
 
                         Spacer(modifier = Modifier.height(OsuSpacing.md))
 
+                        val step2PressInteraction = remember { MutableInteractionSource() }
                         Button(
                             onClick = submitStep2Irc,
                             enabled = !state.isIrcBusy && step2IrcPassword.isNotBlank(),
+                            interactionSource = step2PressInteraction,
                             shape = controlShape,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
+                                .osuPressScale(interactionSource = step2PressInteraction)
                         ) {
                             if (state.isIrcBusy) {
                                 CircularProgressIndicator(
@@ -513,22 +507,18 @@ fun LoginScreen(
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(OsuSpacing.xs))
-                        Text(
-                            text = "OAuth v2 for profile stats, friends, and beatmaps",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
                         Spacer(modifier = Modifier.height(OsuSpacing.lg))
 
+                        val oauthPressInteraction = remember { MutableInteractionSource() }
                         Button(
                             onClick = launchExternalOAuth,
                             enabled = !isOAuthConnecting,
+                            interactionSource = oauthPressInteraction,
                             shape = controlShape,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
+                                .osuPressScale(interactionSource = oauthPressInteraction)
                         ) {
                             if (isOAuthConnecting) {
                                 CircularProgressIndicator(
@@ -620,11 +610,6 @@ fun LoginScreen(
                                     text = "Bancho IRC login",
                                     style = MaterialTheme.typography.titleSmall
                                 )
-                                Text(
-                                    text = "irc.ppy.sh:6667 · unencrypted TCP",
-                                    style = MaterialTheme.typography.labelSmall.tnum(),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
                             }
                             Spacer(modifier = Modifier.height(OsuSpacing.md))
 
@@ -692,13 +677,16 @@ fun LoginScreen(
 
                             Spacer(modifier = Modifier.height(OsuSpacing.sm))
 
+                            val ircPressInteraction = remember { MutableInteractionSource() }
                             Button(
                                 onClick = submitDirectIrc,
                                 enabled = !state.isIrcBusy && ircUsername.isNotBlank() && ircPassword.isNotBlank(),
+                                interactionSource = ircPressInteraction,
                                 shape = controlShape,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
+                                    .osuPressScale(interactionSource = ircPressInteraction)
                             ) {
                                 if (state.isIrcBusy) {
                                     CircularProgressIndicator(

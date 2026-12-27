@@ -39,6 +39,21 @@ object ChatLogFormatter {
         return "osucompanion_${sanitized}_${fileStamp}.${format.extension}"
     }
 
+    internal fun escapeMarkdownInline(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\', '`', '*', '_', '[', ']', '<', '>' -> {
+                    sb.append('\\').append(ch)
+                }
+                '\r' -> Unit
+                '\n' -> sb.append(' ')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     fun format(
         channelName: String,
         channelId: String,
@@ -92,11 +107,13 @@ object ChatLogFormatter {
                 }
                 for (msg in messages) {
                     val stamp = timeFormatter.format(Instant.ofEpochMilli(msg.timestamp))
-                    val sender = msg.senderDisplayName.ifBlank { msg.senderName }.ifBlank { "Unknown" }
+                    val rawSender = msg.senderDisplayName.ifBlank { msg.senderName }.ifBlank { "Unknown" }
+                    val sender = escapeMarkdownInline(rawSender)
+                    val content = escapeMarkdownInline(msg.content)
                     if (msg.isAction) {
-                        sb.appendLine("- `[$stamp]` * $sender ${msg.content}")
+                        sb.appendLine("- `[$stamp]` * $sender $content")
                     } else {
-                        sb.appendLine("- `[$stamp]` **$sender**: ${msg.content}")
+                        sb.appendLine("- `[$stamp]` **$sender**: $content")
                     }
                 }
             }

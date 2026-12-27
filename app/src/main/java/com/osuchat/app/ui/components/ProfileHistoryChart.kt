@@ -1,5 +1,8 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -28,7 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -115,9 +118,9 @@ fun ProfileHistoryChart(
     val padXPx = remember(density) { with(density) { 8.dp.toPx() } }
 
     Surface(
-        shape = RoundedCornerShape(OsuRadius.lg),
+        shape = RoundedCornerShape(OsuRadius.xl),
         color = surfaceColor,
-        border = osuHairlineBorder(),
+        border = null,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier.fillMaxWidth()
@@ -125,6 +128,7 @@ fun ProfileHistoryChart(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .animateContentSize(animationSpec = OsuMotion.sizeSpec())
                 .padding(OsuSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
         ) {
@@ -309,7 +313,7 @@ fun ProfileHistoryChart(
                             }
                             val shortDate = formatDayKey(activePoint.dayKey, dateOutFmt)
                             val secondaryText = if (shortDate.isNotBlank() && shortDate != activePoint.dayKey) {
-                                "$relativeDayLabel · $shortDate"
+                                "$relativeDayLabel $shortDate"
                             } else {
                                 relativeDayLabel
                             }
@@ -317,7 +321,7 @@ fun ProfileHistoryChart(
                             Surface(
                                 shape = RoundedCornerShape(OsuRadius.md),
                                 color = tooltipSurfaceColor,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                border = null,
                                 tonalElevation = 0.dp,
                                 shadowElevation = 0.dp,
                                 modifier = Modifier
@@ -349,16 +353,11 @@ fun ProfileHistoryChart(
                                 }
                             }
                         } else {
-                            Text(
-                                text = "Tap or drag along graph to inspect daily rank",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = surfaces.textMuted
-                            )
+                            Spacer(modifier = Modifier.height(OsuSpacing.xs))
                         }
                     }
 
                     val reusableLinePath = remember { Path() }
-                    val reusableAreaPath = remember { Path() }
 
                     Canvas(
                         modifier = Modifier
@@ -416,27 +415,30 @@ fun ProfileHistoryChart(
                                     end = Offset(cx, padY + plotH),
                                     strokeWidth = 1.5.dp.toPx()
                                 )
-                                drawCircle(
+                                val half = 4.5.dp.toPx()
+                                drawRect(
                                     color = hollowFillColor,
-                                    radius = 5.dp.toPx(),
-                                    center = Offset(cx, cy)
+                                    topLeft = Offset(cx - half, cy - half),
+                                    size = Size(half * 2f, half * 2f)
                                 )
-                                drawCircle(
+                                drawRect(
                                     color = accentColor,
-                                    radius = 5.dp.toPx(),
-                                    center = Offset(cx, cy),
-                                    style = Stroke(width = 2.5.dp.toPx())
+                                    topLeft = Offset(cx - half, cy - half),
+                                    size = Size(half * 2f, half * 2f),
+                                    style = Stroke(width = 2.dp.toPx())
                                 )
                             } else {
-                                drawCircle(
+                                val outerHalf = 4.5.dp.toPx()
+                                val innerHalf = 3.dp.toPx()
+                                drawRect(
                                     color = surfaceColor,
-                                    radius = 5.dp.toPx(),
-                                    center = Offset(cx, cy)
+                                    topLeft = Offset(cx - outerHalf, cy - outerHalf),
+                                    size = Size(outerHalf * 2f, outerHalf * 2f)
                                 )
-                                drawCircle(
+                                drawRect(
                                     color = accentColor,
-                                    radius = 3.5.dp.toPx(),
-                                    center = Offset(cx, cy)
+                                    topLeft = Offset(cx - innerHalf, cy - innerHalf),
+                                    size = Size(innerHalf * 2f, innerHalf * 2f)
                                 )
                             }
                         } else {
@@ -470,67 +472,37 @@ fun ProfileHistoryChart(
                             }
 
                             val bottomY = padY + plotH
-                            val areaPath = reusableAreaPath.apply {
-                                rewind()
-                                addPath(linePath)
-                                lineTo(coords.last().x, bottomY)
-                                lineTo(coords.first().x, bottomY)
-                                close()
-                            }
-
-                            drawPath(
-                                path = areaPath,
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        accentColor.copy(alpha = 0.16f),
-                                        Color.Transparent
-                                    ),
-                                    startY = padY,
-                                    endY = bottomY
-                                )
-                            )
 
                             drawPath(
                                 path = linePath,
                                 color = accentColor,
                                 style = Stroke(
                                     width = 2.dp.toPx(),
-                                    cap = StrokeCap.Round,
-                                    join = StrokeJoin.Round
+                                    cap = StrokeCap.Square,
+                                    join = StrokeJoin.Miter
                                 )
                             )
 
-                            if (coords.size <= 16) {
-                                coords.forEachIndexed { idx, pt ->
-                                    if (idx == activeIndex) return@forEachIndexed
-                                    val isLast = idx == coords.lastIndex
-                                    drawCircle(
-                                        color = surfaceColor,
-                                        radius = if (isLast) 4.dp.toPx() else 2.5.dp.toPx(),
-                                        center = pt
-                                    )
-                                    drawCircle(
-                                        color = accentColor,
-                                        radius = if (isLast) 3.dp.toPx() else 1.75.dp.toPx(),
-                                        center = pt
-                                    )
-                                }
+                            val markIndices = if (coords.size <= 16) {
+                                coords.indices.map { it to (it == coords.lastIndex) }
                             } else {
-                                val endpoints = listOf(0 to false, coords.lastIndex to true)
-                                endpoints.forEach { (idx, isLast) ->
-                                    if (idx == activeIndex) return@forEach
-                                    val pt = coords[idx]
-                                    drawCircle(
-                                        color = surfaceColor,
-                                        radius = if (isLast) 4.dp.toPx() else 2.5.dp.toPx(),
-                                        center = pt
-                                    )
-                                    drawCircle(
-                                        color = accentColor,
-                                        radius = if (isLast) 3.dp.toPx() else 1.75.dp.toPx(),
-                                        center = pt
-                                    )
-                                }
+                                listOf(0 to false, coords.lastIndex to true)
+                            }
+                            markIndices.forEach { (idx, isLast) ->
+                                if (idx == activeIndex) return@forEach
+                                val pt = coords[idx]
+                                val outerHalf = if (isLast) 3.5.dp.toPx() else 2.5.dp.toPx()
+                                val innerHalf = if (isLast) 2.5.dp.toPx() else 1.75.dp.toPx()
+                                drawRect(
+                                    color = surfaceColor,
+                                    topLeft = Offset(pt.x - outerHalf, pt.y - outerHalf),
+                                    size = Size(outerHalf * 2f, outerHalf * 2f)
+                                )
+                                drawRect(
+                                    color = accentColor,
+                                    topLeft = Offset(pt.x - innerHalf, pt.y - innerHalf),
+                                    size = Size(innerHalf * 2f, innerHalf * 2f)
+                                )
                             }
 
                             if (activeIndex != null && activeIndex in coords.indices) {
@@ -541,16 +513,17 @@ fun ProfileHistoryChart(
                                     end = Offset(selectedPt.x, bottomY),
                                     strokeWidth = 1.5.dp.toPx()
                                 )
-                                drawCircle(
+                                val half = 4.5.dp.toPx()
+                                drawRect(
                                     color = hollowFillColor,
-                                    radius = 5.dp.toPx(),
-                                    center = selectedPt
+                                    topLeft = Offset(selectedPt.x - half, selectedPt.y - half),
+                                    size = Size(half * 2f, half * 2f)
                                 )
-                                drawCircle(
+                                drawRect(
                                     color = accentColor,
-                                    radius = 5.dp.toPx(),
-                                    center = selectedPt,
-                                    style = Stroke(width = 2.5.dp.toPx())
+                                    topLeft = Offset(selectedPt.x - half, selectedPt.y - half),
+                                    size = Size(half * 2f, half * 2f),
+                                    style = Stroke(width = 2.dp.toPx())
                                 )
                             }
                         }
@@ -588,17 +561,6 @@ fun ProfileHistoryChart(
                     )
                 }
 
-                val sourceCaption = when {
-                    merged.usesOfficialRankHistory -> "90-day global rank history via osu! API"
-                    merged.usesOsuTrack -> "Rank history via osu!track & local snapshots"
-                    else -> "Snapshots record automatically when viewing your profile or syncing the widget"
-                }
-                Spacer(modifier = Modifier.height(OsuSpacing.xxs))
-                Text(
-                    text = sourceCaption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = surfaces.textMuted
-                )
             }
         }
     }

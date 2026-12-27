@@ -470,7 +470,14 @@ class BeatmapAudioPlayer @Inject constructor(
             setOnCompletionListener { mp ->
                 synchronized(playerLock) {
                     if (mediaPlayer !== mp || playerGeneration != generation) return@setOnCompletionListener
-                    stopLocked()
+                    if (autoAdvanceEnabled && currentQueueIndex + 1 in queueTracks.indices) {
+                        val nextIndex = currentQueueIndex + 1
+                        currentQueueIndex = nextIndex
+                        val nextTrack = queueTracks[nextIndex]
+                        playNewLocked(nextTrack.beatmapsetId, nextTrack.previewAudioUrl)
+                    } else {
+                        stopLocked()
+                    }
                 }
             }
             setOnErrorListener { mp, _, _ ->
@@ -501,25 +508,39 @@ class BeatmapAudioPlayer @Inject constructor(
             }
         }
 
-        runCatching {
-            player.setDataSource(resolvedUrl)
-            playerState = PlayerState.PREPARING
-            player.prepareAsync()
-        }.onFailure { err ->
-            if (mediaPlayer === player && playerGeneration == generation) {
-                if (candidateIndex + 1 < candidates.size) {
-                    mediaPlayer = null
-                    playerState = PlayerState.IDLE
-                    disposeAsync(player, PlayerState.INITIALIZING)
-                    startCandidateLocked(generation, beatmapsetId, candidates, candidateIndex + 1)
-                } else {
-                    playerState = PlayerState.ERROR
-                    releasePlayerLocked()
-                    abandonAudioFocusLocked()
-                    _state.value = buildStateLocked(
-                        beatmapsetId = null,
-                        error = err.message ?: "Failed to load preview"
-                    )
+        scope.launch(Dispatchers.IO) {
+            val prepareErr = runCatching {
+                player.setDataSource(resolvedUrl)
+                synchronized(playerLock) {
+                    if (mediaPlayer !== player || playerGeneration != generation) {
+                        disposeAsync(player, PlayerState.INITIALIZING)
+                        return@launch
+                    }
+                    playerState = PlayerState.PREPARING
+                }
+                player.prepareAsync()
+            }.exceptionOrNull()
+
+            if (prepareErr != null) {
+                synchronized(playerLock) {
+                    if (mediaPlayer === player && playerGeneration == generation) {
+                        if (candidateIndex + 1 < candidates.size) {
+                            mediaPlayer = null
+                            playerState = PlayerState.IDLE
+                            disposeAsync(player, PlayerState.INITIALIZING)
+                            startCandidateLocked(generation, beatmapsetId, candidates, candidateIndex + 1)
+                        } else {
+                            playerState = PlayerState.ERROR
+                            releasePlayerLocked()
+                            abandonAudioFocusLocked()
+                            _state.value = buildStateLocked(
+                                beatmapsetId = null,
+                                error = prepareErr.message ?: "Failed to load preview"
+                            )
+                        }
+                    } else {
+                        disposeAsync(player, PlayerState.INITIALIZING)
+                    }
                 }
             }
         }

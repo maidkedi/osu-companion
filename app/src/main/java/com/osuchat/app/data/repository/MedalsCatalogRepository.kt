@@ -19,6 +19,7 @@ import okhttp3.Request
 import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 private data class OsekaiMedalDto(
@@ -42,12 +43,13 @@ private data class OsekaiMedalDto(
 @Singleton
 class MedalsCatalogRepository @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val gson: Gson
+    private val gson: Gson,
+    @Named("lightweight") okHttpClient: OkHttpClient
 ) {
     private val cacheMutex = Mutex()
     private val cacheFile = File(context.filesDir, "medals_catalog.json")
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = okHttpClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -105,9 +107,17 @@ class MedalsCatalogRepository @Inject constructor(
     }
 
     private fun writeDiskCache(items: List<OsuMedalCatalogItem>) {
+        val parent = cacheFile.parentFile
+        val tmpFile = File(parent, "${cacheFile.name}.tmp")
         runCatching {
-            cacheFile.parentFile?.mkdirs()
-            cacheFile.writeText(gson.toJson(items))
+            parent?.mkdirs()
+            tmpFile.writeText(gson.toJson(items))
+            if (!tmpFile.renameTo(cacheFile)) {
+                tmpFile.copyTo(cacheFile, overwrite = true)
+                tmpFile.delete()
+            }
+        }.onFailure {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
         }
     }
 

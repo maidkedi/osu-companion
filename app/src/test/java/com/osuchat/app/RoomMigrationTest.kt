@@ -103,7 +103,22 @@ class RoomMigrationTest {
 
         val versionMatch = Regex("""@Database\s*\([\s\S]*?version\s*=\s*(\d+)""").find(dbSource)
         assertNotNull(versionMatch)
-        assertEquals(9, versionMatch!!.groupValues[1].toInt())
+        assertEquals(10, versionMatch!!.groupValues[1].toInt())
+        assertTrue(
+            "Expected exportSchema = true in OsuChatDatabase",
+            Regex("""exportSchema\s*=\s*true""").containsMatchIn(dbSource)
+        )
+
+        val appModuleFile = listOf(
+            File("src/main/java/com/osuchat/app/di/AppModule.kt"),
+            File("app/src/main/java/com/osuchat/app/di/AppModule.kt")
+        ).firstOrNull { it.isFile }
+        assertNotNull("Expected AppModule.kt source file in workspace", appModuleFile)
+        val appModuleSource = appModuleFile!!.readText()
+        assertTrue(
+            "Production Room builder must not call fallbackToDestructiveMigration()",
+            !appModuleSource.contains("fallbackToDestructiveMigration")
+        )
 
         val expectedEntityClasses = listOf(
             "ChannelEntity::class",
@@ -165,11 +180,16 @@ class RoomMigrationTest {
                 OsuChatDatabase.MIGRATION_6_7.migrate(db)
             }.filter { it.trim().startsWith("CREATE INDEX", ignoreCase = true) }
         )
+        val v10Indexes = parseCreateIndexStatements(
+            captureExecutedSql { db ->
+                OsuChatDatabase.MIGRATION_9_10.migrate(db)
+            }
+        )
 
         val entitiesFile = resolveLocalSourceFile("Entities.kt")
         assertNotNull("Expected Entities.kt source file in workspace", entitiesFile)
         val sourceEntityIndexes = parseEntityIndicesFromSource(entitiesFile!!.readText())
-        assertEquals(sourceEntityIndexes, preExistingV5Indexes + migratedIndexes + v7MappoolIndexes)
+        assertEquals(sourceEntityIndexes, preExistingV5Indexes + migratedIndexes + v7MappoolIndexes + v10Indexes)
     }
 
     @Test
@@ -242,5 +262,51 @@ class RoomMigrationTest {
         assertTrue(executedSql.any { it.contains("CREATE TABLE IF NOT EXISTS `bookmarked_messages`") })
         assertTrue(executedSql.any { it.contains("CREATE TABLE IF NOT EXISTS `friend_score_events`") })
         assertTrue(executedSql.any { it.contains("CREATE TABLE IF NOT EXISTS `profile_history`") })
+    }
+
+    @Test
+    fun allMigrations_formContiguousChainFromVersion1To10() {
+        val migrations = OsuChatDatabase.ALL_MIGRATIONS
+        assertEquals(9, migrations.size)
+        for (i in migrations.indices) {
+            val expectedStart = i + 1
+            val expectedEnd = i + 2
+            assertEquals("Migration index $i startVersion", expectedStart, migrations[i].startVersion)
+            assertEquals("Migration index $i endVersion", expectedEnd, migrations[i].endVersion)
+        }
+    }
+
+    @Test
+    fun migration9To10_createsAllNewIndices() {
+        assertEquals(9, OsuChatDatabase.MIGRATION_9_10.startVersion)
+        assertEquals(10, OsuChatDatabase.MIGRATION_9_10.endVersion)
+
+        val executedSql = captureExecutedSql { db ->
+            OsuChatDatabase.MIGRATION_9_10.migrate(db)
+        }
+        assertEquals(4, executedSql.size)
+        val created = parseCreateIndexStatements(executedSql)
+        val expected = setOf(
+            IndexSpec("messages", "index_messages_deliveryStatus", listOf("deliveryStatus")),
+            IndexSpec("bookmarked_messages", "index_bookmarked_messages_bookmarkedAt_messageTimestamp", listOf("bookmarkedAt", "messageTimestamp")),
+            IndexSpec("friend_score_events", "index_friend_score_events_recordedAt_scoreId", listOf("recordedAt", "scoreId")),
+            IndexSpec("profile_history", "index_profile_history_mode_dayKey", listOf("mode", "dayKey"))
+        )
+        assertEquals(expected, created)
+    }
+
+    @Test
+    fun migration1To4_createsTablesIndicesAndNormalizesChannelIds() {
+        val sql12 = captureExecutedSql { OsuChatDatabase.MIGRATION_1_2.migrate(it) }
+        assertTrue(sql12.any { it.contains("CREATE TABLE IF NOT EXISTS tracked_friends") })
+
+        val sql23 = captureExecutedSql { OsuChatDatabase.MIGRATION_2_3.migrate(it) }
+        assertTrue(sql23.any { it.contains("CREATE TABLE IF NOT EXISTS saved_beatmaps") })
+
+        val sql34 = captureExecutedSql { OsuChatDatabase.MIGRATION_3_4.migrate(it) }
+        assertTrue(sql34.any { it.contains("index_channels_isJoined_lastMessageTimestamp") })
+        assertTrue(sql34.any { it.contains("index_player_profile_cache_userId") })
+        assertTrue(sql34.any { it.contains("index_saved_beatmaps_savedAt") })
+        assertTrue(sql34.any { it.contains("UPDATE messages") })
     }
 }

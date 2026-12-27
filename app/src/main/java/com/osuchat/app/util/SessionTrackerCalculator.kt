@@ -6,6 +6,7 @@ import com.osuchat.app.domain.model.PlayerProfile
 import com.osuchat.app.domain.model.ProfileHistoryPoint
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.math.roundToInt
 
@@ -110,7 +111,8 @@ object SessionTrackerCalculator {
 
     private fun parseIsoTimestampMs(raw: String?): Long? {
         val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching { Instant.parse(clean).toEpochMilli() }.getOrNull()
+        return runCatching { OffsetDateTime.parse(clean).toInstant().toEpochMilli() }
+            .getOrElse { runCatching { Instant.parse(clean).toEpochMilli() }.getOrNull() }
     }
 
     fun formatPlaytime(totalSeconds: Int): String {

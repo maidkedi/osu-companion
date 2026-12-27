@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
@@ -43,6 +44,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -124,7 +126,13 @@ class BanchoStatsWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH_WIDGET) {
-            enqueueImmediateRefresh(context.applicationContext)
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastManualRefreshAtMs.get()
+            if (now - prev >= MANUAL_REFRESH_COOLDOWN_MS &&
+                lastManualRefreshAtMs.compareAndSet(prev, now)
+            ) {
+                enqueueImmediateRefresh(context.applicationContext, userInitiated = true)
+            }
         }
     }
 
@@ -133,6 +141,9 @@ class BanchoStatsWidget : AppWidgetProvider() {
         private const val PERIODIC_WORK_NAME = "bancho_stats_widget_periodic"
         private const val IMMEDIATE_WORK_NAME = "bancho_stats_widget_immediate"
         private const val AVATAR_CACHE_FILE = "bancho_widget_avatar.png"
+        private const val AVATAR_URL_CACHE_FILE = "bancho_widget_avatar.url"
+        private const val MANUAL_REFRESH_COOLDOWN_MS = 10_000L
+        private val lastManualRefreshAtMs = AtomicLong(0L)
         const val MAX_WIDGET_BITMAP_PX = 128
         const val MAX_WIDGET_BITMAP_BYTES = 256 * 1024
         private const val MAX_CACHE_FILE_BYTES = 2L * 1024L * 1024L
@@ -171,12 +182,18 @@ class BanchoStatsWidget : AppWidgetProvider() {
             }
         }
 
-        fun enqueueImmediateRefresh(context: Context) {
+        fun enqueueImmediateRefresh(context: Context, userInitiated: Boolean = false) {
             val appContext = context.applicationContext
             runCatching {
-                val request = OneTimeWorkRequestBuilder<BanchoWidgetUpdateWorker>()
-                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
+                val builder = OneTimeWorkRequestBuilder<BanchoWidgetUpdateWorker>()
+                    .setConstraints(constraints)
+                if (userInitiated) {
+                    builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                }
+                val request = builder.build()
                 // Coalesce concurrent triggers so live widget refresh work is never cancelled mid-flight.
                 WorkManager.getInstance(appContext).enqueueUniqueWork(
                     IMMEDIATE_WORK_NAME,
@@ -205,7 +222,11 @@ class BanchoStatsWidget : AppWidgetProvider() {
             } else {
                 null
             }
-            renderSnapshotToWidgetIds(appContext, manager, ids, snapshot, bitmap)
+            try {
+                renderSnapshotToWidgetIds(appContext, manager, ids, snapshot, bitmap)
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+            }
         }
 
         private suspend fun renderFromPreferences(
@@ -225,7 +246,11 @@ class BanchoStatsWidget : AppWidgetProvider() {
             } else {
                 null
             }
-            renderSnapshotToWidgetIds(appContext, appWidgetManager, appWidgetIds, snapshot, avatarBitmap)
+            try {
+                renderSnapshotToWidgetIds(appContext, appWidgetManager, appWidgetIds, snapshot, avatarBitmap)
+            } finally {
+                if (avatarBitmap != null && !avatarBitmap.isRecycled) avatarBitmap.recycle()
+            }
         }
 
         suspend fun updateFromPreferences(context: Context) {
@@ -269,6 +294,19 @@ class BanchoStatsWidget : AppWidgetProvider() {
 
         fun avatarCacheFile(context: Context): File = File(context.applicationContext.cacheDir, AVATAR_CACHE_FILE)
 
+        fun avatarUrlCacheFile(context: Context): File = File(context.applicationContext.cacheDir, AVATAR_URL_CACHE_FILE)
+
+        fun readCachedAvatarUrl(context: Context): String? = runCatching {
+            val f = avatarUrlCacheFile(context)
+            if (f.exists() && f.isFile) f.readText().trim().takeIf { it.isNotEmpty() } else null
+        }.getOrNull()
+
+        fun writeCachedAvatarUrl(context: Context, url: String) {
+            runCatching {
+                avatarUrlCacheFile(context).writeText(url.trim())
+            }
+        }
+
         fun clearAvatarCache(context: Context) {
             runCatching {
                 val file = avatarCacheFile(context)
@@ -278,6 +316,10 @@ class BanchoStatsWidget : AppWidgetProvider() {
                 val tmpFile = File(file.parentFile, "$AVATAR_CACHE_FILE.tmp")
                 if (tmpFile.exists()) {
                     tmpFile.delete()
+                }
+                val urlFile = avatarUrlCacheFile(context)
+                if (urlFile.exists()) {
+                    urlFile.delete()
                 }
             }
         }
@@ -544,20 +586,26 @@ class BanchoStatsWidget : AppWidgetProvider() {
             val expandedViews = buildThemedRemoteViews(compact = false, avatarForRender = safeBitmap)
             var fallbackExpandedViews: RemoteViews? = null
 
-            for (appWidgetId in appWidgetIds) {
-                try {
-                    pushToWidget(appWidgetId, compactViews, expandedViews)
-                } catch (_: Throwable) {
-                    // Retry without bitmap if Binder TransactionTooLargeException or OOM occurs so
-                    // theme, stats, click PendingIntents, and responsive grid bindings stay intact.
-                    if (safeBitmap != null) {
-                        val noBitmapExpanded = fallbackExpandedViews
-                            ?: buildThemedRemoteViews(compact = false, avatarForRender = null)
-                                .also { fallbackExpandedViews = it }
-                        runCatching {
-                            pushToWidget(appWidgetId, compactViews, noBitmapExpanded)
+            try {
+                for (appWidgetId in appWidgetIds) {
+                    try {
+                        pushToWidget(appWidgetId, compactViews, expandedViews)
+                    } catch (_: Throwable) {
+                        // Retry without bitmap if Binder TransactionTooLargeException or OOM occurs so
+                        // theme, stats, click PendingIntents, and responsive grid bindings stay intact.
+                        if (safeBitmap != null) {
+                            val noBitmapExpanded = fallbackExpandedViews
+                                ?: buildThemedRemoteViews(compact = false, avatarForRender = null)
+                                    .also { fallbackExpandedViews = it }
+                            runCatching {
+                                pushToWidget(appWidgetId, compactViews, noBitmapExpanded)
+                            }
                         }
                     }
+                }
+            } finally {
+                if (safeBitmap != null && safeBitmap !== avatarBitmap && !safeBitmap.isRecycled) {
+                    safeBitmap.recycle()
                 }
             }
         }

@@ -2,6 +2,7 @@ package com.osuchat.app.ui.components
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -250,6 +251,7 @@ fun AppUpdateDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut))
                         .padding(OsuSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
                 ) {

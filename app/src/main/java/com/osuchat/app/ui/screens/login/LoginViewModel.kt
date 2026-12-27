@@ -11,6 +11,7 @@ import com.osuchat.app.domain.model.AppSettings
 import com.osuchat.app.domain.model.ConnectionStatus
 import com.osuchat.app.domain.repository.ChatRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +46,8 @@ class LoginViewModel @Inject constructor(
     private val isOAuthBusy = MutableStateFlow(false)
     private val localError = MutableStateFlow<String?>(null)
     private val dismissedRepoError = MutableStateFlow<String?>(null)
+    private var oauthJob: Job? = null
+    private var ircJob: Job? = null
 
     val uiState: StateFlow<LoginUiState> = combine(
         chatRepository.settings,
@@ -76,14 +79,14 @@ class LoginViewModel @Inject constructor(
         LoginUiState(
             settings = settings,
             isIrcBusy = ircBusy,
-            isOAuthBusy = oauthBusy || status == ConnectionStatus.CONNECTING,
+            isOAuthBusy = oauthBusy,
             isIrcAuthError = ircAuthErr,
             isSessionExpired = sessionExpired,
             isNetworkOnline = networkOnline,
             errorMessage = err ?: activeRepoErr,
             connectionStatus = status
         )
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, LoginUiState())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LoginUiState())
 
     fun startOAuthLogin(context: Context) {
         if (!networkMonitor.isOnline.value) {
@@ -114,10 +117,11 @@ class LoginViewModel @Inject constructor(
     }
 
     fun handleInAppOAuthRedirect(uri: Uri) {
+        if (isOAuthBusy.value || oauthJob?.isActive == true) return
         localError.value = null
         dismissedRepoError.value = null
         isOAuthBusy.value = true
-        viewModelScope.launch {
+        oauthJob = viewModelScope.launch {
             try {
                 val result = chatRepository.handleOAuthRedirect(uri)
                 if (result.isFailure) {
@@ -134,11 +138,14 @@ class LoginViewModel @Inject constructor(
     }
 
     fun onInAppOAuthCancelled() {
+        oauthJob?.cancel()
+        oauthJob = null
         isOAuthBusy.value = false
         chatRepository.cancelOAuthLoginAttempt()
     }
 
     fun completeIrcOnboarding(ircPassword: String, onSuccess: () -> Unit) {
+        if (isIrcBusy.value || ircJob?.isActive == true) return
         if (!networkMonitor.isOnline.value) {
             localError.value = "No internet connection. Check Wi-Fi or mobile data and retry."
             return
@@ -147,7 +154,7 @@ class LoginViewModel @Inject constructor(
         dismissedRepoError.value = null
         chatRepository.clearConnectionError()
         isIrcBusy.value = true
-        viewModelScope.launch {
+        ircJob = viewModelScope.launch {
             try {
                 val result = chatRepository.completeIrcSetupForOAuth(ircPassword)
                 if (result.isSuccess) {
@@ -166,6 +173,7 @@ class LoginViewModel @Inject constructor(
     }
 
     fun loginWithIrc(username: String, ircPassword: String, onSuccess: () -> Unit) {
+        if (isIrcBusy.value || ircJob?.isActive == true) return
         if (!networkMonitor.isOnline.value) {
             localError.value = "No internet connection. Check Wi-Fi or mobile data and retry."
             return
@@ -174,7 +182,7 @@ class LoginViewModel @Inject constructor(
         dismissedRepoError.value = null
         chatRepository.clearConnectionError()
         isIrcBusy.value = true
-        viewModelScope.launch {
+        ircJob = viewModelScope.launch {
             try {
                 val result = chatRepository.loginWithIrc(username, ircPassword)
                 if (result.isSuccess) {
@@ -193,6 +201,10 @@ class LoginViewModel @Inject constructor(
     }
 
     fun resetOAuthAccount() {
+        oauthJob?.cancel()
+        oauthJob = null
+        ircJob?.cancel()
+        ircJob = null
         localError.value = null
         dismissedRepoError.value = null
         isIrcBusy.value = false

@@ -11,7 +11,11 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.osuchat.app.domain.model.OszDownloadState
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,14 +29,17 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 @Singleton
 class BeatmapDownloadRepository @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    @Named("lightweight") okHttpClient: OkHttpClient
 ) {
 
     companion object {
@@ -42,9 +49,10 @@ class BeatmapDownloadRepository @Inject constructor(
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val DOWNLOAD_RELATIVE_SUBDIR = "OsuCompanion"
         private const val OSZ_MIME_TYPE = "application/octet-stream"
+        private const val MAX_OSZ_CACHE_BYTES = 150L * 1024L * 1024L
     }
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = okHttpClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -52,6 +60,8 @@ class BeatmapDownloadRepository @Inject constructor(
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    private val oszCacheLock = Any()
 
     private val _downloadStates = MutableStateFlow<Map<Long, OszDownloadState>>(emptyMap())
     val downloadStates: StateFlow<Map<Long, OszDownloadState>> = _downloadStates.asStateFlow()
@@ -101,7 +111,8 @@ class BeatmapDownloadRepository @Inject constructor(
 
         lockFor(beatmapsetId).withLock {
             val fileName = sanitizeOszFileName(beatmapsetId, artist, title)
-            runCatching {
+            val prevState = _downloadStates.value[beatmapsetId]
+            try {
                 setState(beatmapsetId, OszDownloadState.Downloading(progressPercent = null))
                 val cachedFile = ensureCachedOszFile(beatmapsetId, fileName, emitProgress = true)
                 val savedUri = writeOszToDownloads(cachedFile, fileName)
@@ -110,12 +121,16 @@ class BeatmapDownloadRepository @Inject constructor(
                     fileName = fileName
                 )
                 setState(beatmapsetId, downloaded)
-                downloaded
-            }.onFailure { err ->
+                Result.success(downloaded)
+            } catch (ce: CancellationException) {
+                setState(beatmapsetId, prevState ?: OszDownloadState.Idle)
+                throw ce
+            } catch (err: Throwable) {
                 setState(
                     beatmapsetId,
                     OszDownloadState.Error(err.message?.takeIf { it.isNotBlank() } ?: "Download failed")
                 )
+                Result.failure(err)
             }
         }
     }
@@ -132,9 +147,10 @@ class BeatmapDownloadRepository @Inject constructor(
         lockFor(beatmapsetId).withLock {
             val fileName = sanitizeOszFileName(beatmapsetId, artist, title)
             val prevState = _downloadStates.value[beatmapsetId]
-            runCatching {
+            try {
                 val cachedFile = getCachedOszFile(fileName)
                 val readyFile = if (cachedFile.exists() && cachedFile.length() > 0L) {
+                    runCatching { cachedFile.setLastModified(System.currentTimeMillis()) }
                     cachedFile
                 } else {
                     setState(beatmapsetId, OszDownloadState.Downloading(progressPercent = null))
@@ -156,12 +172,16 @@ class BeatmapDownloadRepository @Inject constructor(
                         )
                     )
                 }
-                contentUri to fileName
-            }.onFailure { err ->
+                Result.success(contentUri to fileName)
+            } catch (ce: CancellationException) {
+                setState(beatmapsetId, prevState ?: OszDownloadState.Idle)
+                throw ce
+            } catch (err: Throwable) {
                 setState(
                     beatmapsetId,
                     OszDownloadState.Error(err.message?.takeIf { it.isNotBlank() } ?: "Could not prepare .osz for share")
                 )
+                Result.failure(err)
             }
         }
     }
@@ -188,13 +208,14 @@ class BeatmapDownloadRepository @Inject constructor(
 
     private fun getCachedOszFile(fileName: String): File = File(getOszCacheDir(), fileName)
 
-    private fun ensureCachedOszFile(
+    private suspend fun ensureCachedOszFile(
         beatmapsetId: Long,
         fileName: String,
         emitProgress: Boolean
     ): File {
         val targetFile = getCachedOszFile(fileName)
         if (targetFile.exists() && targetFile.length() > 0L) {
+            runCatching { targetFile.setLastModified(System.currentTimeMillis()) }
             return targetFile
         }
 
@@ -204,7 +225,8 @@ class BeatmapDownloadRepository @Inject constructor(
         )
         var lastError: Throwable? = null
         for (mirrorUrl in mirrors) {
-            val partFile = File(getOszCacheDir(), "$fileName.part")
+            currentCoroutineContext().ensureActive()
+            val partFile = File(getOszCacheDir(), "$fileName.${UUID.randomUUID().toString().take(8)}.part")
             if (partFile.exists()) partFile.delete()
             try {
                 streamFromMirror(
@@ -216,21 +238,51 @@ class BeatmapDownloadRepository @Inject constructor(
                         }
                     }
                 )
-                if (targetFile.exists()) targetFile.delete()
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
-                    partFile.delete()
+                currentCoroutineContext().ensureActive()
+                synchronized(oszCacheLock) {
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    runCatching { targetFile.setLastModified(System.currentTimeMillis()) }
+                    evictOszCacheLocked(protectedFile = targetFile)
                 }
                 return targetFile
+            } catch (ce: CancellationException) {
+                runCatching { if (partFile.exists()) partFile.delete() }
+                throw ce
             } catch (t: Throwable) {
-                if (partFile.exists()) partFile.delete()
+                runCatching { if (partFile.exists()) partFile.delete() }
                 lastError = t
             }
         }
         throw (lastError ?: IOException("Failed to download beatmapset $beatmapsetId from mirrors"))
     }
 
-    private fun streamFromMirror(
+    private fun evictOszCacheLocked(protectedFile: File? = null) {
+        val cacheDir = getOszCacheDir()
+        val entries = cacheDir.listFiles() ?: return
+        val oszFiles = entries.filter { it.isFile && it.name.endsWith(".osz", ignoreCase = true) }
+        var totalBytes = oszFiles.sumOf { it.length() }
+        if (totalBytes <= MAX_OSZ_CACHE_BYTES) return
+
+        val protectedPath = protectedFile?.absolutePath
+        val sorted = oszFiles.sortedWith(
+            compareBy<File> { it.absolutePath == protectedPath }
+                .thenBy { it.lastModified() }
+        )
+        for (file in sorted) {
+            if (totalBytes <= MAX_OSZ_CACHE_BYTES) break
+            if (file.absolutePath == protectedPath) continue
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                totalBytes -= size
+            }
+        }
+    }
+
+    private suspend fun streamFromMirror(
         url: String,
         destination: File,
         onProgress: (Int?) -> Unit
@@ -242,46 +294,58 @@ class BeatmapDownloadRepository @Inject constructor(
             .get()
             .build()
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Mirror HTTP ${response.code}")
+        val call = client.newCall(request)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                call.cancel()
             }
-            val body = response.body ?: throw IOException("Empty mirror response")
-            val contentType = response.header("Content-Type").orEmpty()
-            if (contentType.contains("text/html", ignoreCase = true)) {
-                throw IOException("Mirror returned HTML instead of .osz archive")
-            }
+        }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Mirror HTTP ${response.code}")
+                }
+                val body = response.body ?: throw IOException("Empty mirror response")
+                val contentType = response.header("Content-Type").orEmpty()
+                if (contentType.contains("text/html", ignoreCase = true)) {
+                    throw IOException("Mirror returned HTML instead of .osz archive")
+                }
 
-            val contentLength = body.contentLength()
-            var totalBytesRead = 0L
-            var lastReportedPct = -1
+                val contentLength = body.contentLength()
+                var totalBytesRead = 0L
+                var lastReportedPct = -1
 
-            onProgress(if (contentLength > 0L) 0 else null)
+                onProgress(if (contentLength > 0L) 0 else null)
 
-            body.byteStream().use { input ->
-                FileOutputStream(destination).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        output.write(buffer, 0, read)
-                        totalBytesRead += read
-                        if (contentLength > 0L) {
-                            val pct = ((totalBytesRead * 100L) / contentLength).toInt().coerceIn(0, 100)
-                            if (pct != lastReportedPct) {
-                                lastReportedPct = pct
-                                onProgress(pct)
+                body.byteStream().use { input ->
+                    FileOutputStream(destination).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            totalBytesRead += read
+                            if (contentLength > 0L) {
+                                val pct = ((totalBytesRead * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                if (pct != lastReportedPct) {
+                                    lastReportedPct = pct
+                                    onProgress(pct)
+                                }
                             }
                         }
+                        output.flush()
                     }
-                    output.flush()
+                }
+
+                if (totalBytesRead <= 0L) {
+                    throw IOException("Downloaded .osz archive is empty")
                 }
             }
-
-            if (totalBytesRead <= 0L) {
-                throw IOException("Downloaded .osz archive is empty")
-            }
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 

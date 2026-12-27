@@ -54,6 +54,7 @@ import com.osuchat.app.util.MappoolPickBanResolver
 import com.osuchat.app.util.MpLobbyParser
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -71,7 +72,9 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -127,8 +130,7 @@ private data class ChatSessionSnapshot(
     val channelWallpaper: WallpaperConfig?,
     val settings: AppSettings,
     val connectionStatus: ConnectionStatus,
-    val connectionError: String?,
-    val audioState: AudioPlaybackState
+    val connectionError: String?
 )
 
 @Immutable
@@ -145,7 +147,6 @@ data class ChatUiState(
     val connectionStatus: ConnectionStatus = ConnectionStatus.OFFLINE,
     val connectionError: String? = null,
     val isExplicitlyDisconnected: Boolean = false,
-    val audioState: AudioPlaybackState = AudioPlaybackState(),
     val selfUserId: Long = 0L,
     val selfUsername: String = "",
     val selfIrcUsername: String = "",
@@ -246,6 +247,9 @@ class ChatViewModel @Inject constructor(
     private var selectedOsuTrackJob: Job? = null
     private var selectedOsuTrackSeq = 0L
     private var loadMoreBestScoresJob: Job? = null
+    private var matchHistoryJob: Job? = null
+
+    val audioState: StateFlow<AudioPlaybackState> = beatmapAudioPlayer.state
 
     private val _effects = MutableSharedFlow<ChatUiEffect>(extraBufferCapacity = 16)
     val effects: SharedFlow<ChatUiEffect> = _effects.asSharedFlow()
@@ -272,7 +276,7 @@ class ChatViewModel @Inject constructor(
                 )
             }
         }
-    }
+    }.shareIn(viewModelScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
     private val sessionSnapshotFlow = combine(
         _selectedChannelId.flatMapLatest { chId ->
@@ -280,17 +284,49 @@ class ChatViewModel @Inject constructor(
         },
         chatRepository.settings,
         chatRepository.connectionStatus,
-        chatRepository.connectionError,
-        beatmapAudioPlayer.state
-    ) { channelWallpaper, settings, status, connError, audio ->
+        chatRepository.connectionError
+    ) { channelWallpaper, settings, status, connError ->
         ChatSessionSnapshot(
             channelWallpaper = channelWallpaper,
             settings = settings,
             connectionStatus = status,
-            connectionError = connError,
-            audioState = audio
+            connectionError = connError
         )
     }
+
+    private data class MpLobbyParseInput(
+        val channelId: String,
+        val channelName: String,
+        val messages: List<ChatMessage>
+    )
+
+    private val mpLobbyFlow = combine(
+        _selectedChannelId,
+        channelSnapshotFlow
+    ) { chId, chSnap ->
+        if (!chId.startsWith("#mp_", ignoreCase = true)) {
+            null
+        } else {
+            MpLobbyParseInput(
+                channelId = chId,
+                channelName = chSnap.channel?.name ?: chId,
+                messages = chSnap.messages
+            )
+        }
+    }
+        .distinctUntilChanged()
+        .map { input ->
+            input?.let {
+                MpLobbyParser.parseLobbyState(
+                    channelId = it.channelId,
+                    channelName = it.channelName,
+                    messages = it.messages
+                )
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
     private val historySnapshotFlow = combine(
         _selectedChannelId.flatMapLatest { chId ->
@@ -316,7 +352,8 @@ class ChatViewModel @Inject constructor(
         chatRepository.dotOnlyChannels,
         chatRepository.chatUserColors,
         historySnapshotFlow,
-        chatRepository.trackedAlertConfigs
+        chatRepository.trackedAlertConfigs,
+        mpLobbyFlow
     ) { values ->
         val chSnap = values[0] as ChatChannelSnapshot
         val sessSnap = values[1] as ChatSessionSnapshot
@@ -339,6 +376,7 @@ class ChatViewModel @Inject constructor(
         val historyPair = values[11] as Pair<ChannelHistoryState, Boolean>
         @Suppress("UNCHECKED_CAST")
         val trackedAlertConfigs = values[12] as Map<String, TrackedPlayerAlertConfig>
+        val mpState = values[13] as MpLobbyState?
         val (historyState, repoRequiresReauth) = historyPair
         val rawMessages = chSnap.messages
         val filteredMessages = if (local.retriedMessageIds.isEmpty()) {
@@ -355,16 +393,6 @@ class ChatViewModel @Inject constructor(
                 currentIrcUsername = sessSnap.settings.ircUsername
             )
             if (effectiveOutgoing == msg.isOutgoing) msg else msg.copy(isOutgoing = true)
-        }
-
-        val mpState = if (isMpRoom) {
-            MpLobbyParser.parseLobbyState(
-                channelId = channelId,
-                channelName = chSnap.channel?.name ?: channelId,
-                messages = visibleMessages
-            )
-        } else {
-            null
         }
 
         val displaySeriesState = if (mpState != null && !rawSeriesState.isCustomTeamNames) {
@@ -424,7 +452,6 @@ class ChatViewModel @Inject constructor(
                 sanitizeError(it, "Connection unavailable.")
             },
             isExplicitlyDisconnected = sessSnap.settings.isExplicitlyDisconnected,
-            audioState = sessSnap.audioState,
             selfUserId = sessSnap.settings.userId,
             selfUsername = sessSnap.settings.username,
             selfIrcUsername = sessSnap.settings.ircUsername,
@@ -485,9 +512,7 @@ class ChatViewModel @Inject constructor(
                 }
         }
         viewModelScope.launch {
-            uiState
-                .map { it.mpLobbyState }
-                .distinctUntilChanged()
+            mpLobbyFlow
                 .collect { lobby ->
                     if (lobby != null && isMpRoom) {
                         syncLobbyAutoScoring(lobby)
@@ -509,9 +534,9 @@ class ChatViewModel @Inject constructor(
                 }
         }
         viewModelScope.launch {
-            uiState
-                .map { state ->
-                    state.channel?.type to state.messages.takeLast(50).map { it.senderName }
+            channelSnapshotFlow
+                .map { snap ->
+                    snap.channel?.type to snap.messages.takeLast(50).map { it.senderName }
                 }
                 .distinctUntilChanged()
                 .collect { (channelType, senders) ->
@@ -536,8 +561,11 @@ class ChatViewModel @Inject constructor(
         _focusMessageId.value = focusMessageId?.takeIf { it.isNotBlank() }
         if (!changed) return
         profileLoadJob?.cancel()
+        selectedOsuTrackJob?.cancel()
         loadMoreBestScoresJob?.cancel()
+        matchHistoryJob?.cancel()
         profileRequestSeq++
+        selectedOsuTrackSeq++
         messageWindowLimit.value = ChatRepository.DEFAULT_MESSAGE_WINDOW
         localState.update {
             it.copy(
@@ -552,6 +580,9 @@ class ChatViewModel @Inject constructor(
                 isLoadingMoreBestScores = false,
                 canLoadMoreBestScores = false,
                 profileError = null,
+                selectedProfileLocalHistory = emptyList(),
+                selectedProfileOsuTrack = emptyList(),
+                isSelectedProfileOsuTrackLoading = false,
                 mpMatchHistory = null,
                 isMpHistoryLoading = false,
                 mpHistoryError = null,
@@ -582,11 +613,11 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun sendInput(input: String) {
+    fun sendInput(input: String, targetChannelId: String = channelId) {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
-            sendChatCommand(channelId, trimmed).onSuccess { outcome ->
+            sendChatCommand(targetChannelId, trimmed).onSuccess { outcome ->
                 when (outcome) {
                     is CommandOutcome.NavigateToChannel -> {
                         _effects.emit(ChatUiEffect.NavigateToChannel(outcome.channelId))
@@ -656,12 +687,13 @@ class ChatViewModel @Inject constructor(
 
     fun uploadAndSendImage(uri: Uri) {
         if (localState.value.isUploadingImage) return
+        val targetChannelId = channelId
         viewModelScope.launch {
             localState.update { it.copy(isUploadingImage = true) }
             try {
                 imageUploadRepository.compressAndUpload(uri)
                     .onSuccess { imageUrl ->
-                        sendInput(imageUrl)
+                        sendInput(imageUrl, targetChannelId = targetChannelId)
                     }
                     .onFailure { err ->
                         if (err is CancellationException) throw err
@@ -1049,10 +1081,13 @@ class ChatViewModel @Inject constructor(
     }
 
     fun refreshMpMatchHistory(matchId: Long) {
-        viewModelScope.launch {
+        matchHistoryJob?.cancel()
+        val targetChannelId = channelId
+        matchHistoryJob = viewModelScope.launch {
             localState.update { it.copy(isMpHistoryLoading = true, mpHistoryError = null) }
             chatRepository.fetchMatchHistory(matchId)
                 .onSuccess { history ->
+                    if (!channelId.equals(targetChannelId, ignoreCase = true)) return@onSuccess
                     localState.update {
                         it.copy(
                             mpMatchHistory = history,
@@ -1063,6 +1098,7 @@ class ChatViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (!channelId.equals(targetChannelId, ignoreCase = true)) return@onFailure
                     localState.update {
                         it.copy(
                             isMpHistoryLoading = false,

@@ -370,17 +370,27 @@ fun MappoolManagerDialog(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Spacer(Modifier.height(OsuSpacing.xxs))
-                                                val previewTags = pool.slots.take(5).joinToString(" · ") { it.slotTag }
-                                                Text(
-                                                    text = buildString {
-                                                        append("${pool.slots.size} slots")
-                                                        if (previewTags.isNotEmpty()) append(" · $previewTags")
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall.tnum(),
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
+                                                val previewTags = pool.slots.take(5).joinToString(", ") { it.slotTag }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                                                ) {
+                                                    Text(
+                                                        text = "${pool.slots.size} slots",
+                                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1
+                                                    )
+                                                    if (previewTags.isNotEmpty()) {
+                                                        Text(
+                                                            text = previewTags,
+                                                            style = MaterialTheme.typography.labelSmall.tnum(),
+                                                            color = surfaces.textMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
                                             }
                                             Box {
                                                 IconButton(
@@ -553,7 +563,7 @@ fun MappoolManagerDialog(
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
                                                 Text(
-                                                    text = detectedJsonDto.slots.take(6).joinToString(" · ") { "${it.slotTag} (${it.mods})" },
+                                                    text = detectedJsonDto.slots.take(6).joinToString(", ") { "${it.slotTag} (${it.mods})" },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -716,23 +726,30 @@ fun MappoolManagerDialog(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Spacer(Modifier.width(OsuSpacing.sm))
-                                        Text(
-                                            text = String.format(
-                                                Locale.US,
-                                                "★ %.2f · %.0f BPM",
-                                                beatmapMeta.starRating,
-                                                beatmapMeta.bpm
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall.tnum(),
-                                            color = surfaces.textMuted,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                                        ) {
+                                            Text(
+                                                text = String.format(Locale.US, "★ %.2f", beatmapMeta.starRating),
+                                                style = MaterialTheme.typography.labelSmall.tnum(),
+                                                color = surfaces.textMuted,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                            Text(
+                                                text = String.format(Locale.US, "%.0f BPM", beatmapMeta.bpm),
+                                                style = MaterialTheme.typography.labelSmall.tnum(),
+                                                color = surfaces.textMuted,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
                                     }
                                 } else if (parsedRowId != null) {
                                     Text(
                                         text = if (resolvingBeatmapId == parsedRowId) {
-                                            "ID: $parsedRowId · Loading metadata…"
+                                            "Loading beatmap #$parsedRowId…"
                                         } else {
                                             "ID: $parsedRowId"
                                         },

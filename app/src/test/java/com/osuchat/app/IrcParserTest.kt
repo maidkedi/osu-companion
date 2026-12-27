@@ -254,4 +254,25 @@ class IrcParserTest {
             BanchoIrcClient.sanitizeIrcPassword(" secret_pass\r\nPASS_evil\u0000 ")
         )
     }
+
+    @Test
+    fun chunkPrivMsgLines_stripsCtcpSplitsUtf8SafelyAndCapsLines() {
+        // Strips \u0001 CTCP markers
+        val cleaned = BanchoIrcClient.chunkPrivMsgLines("hello \u0001VERSION\u0001 world")
+        assertEquals(listOf("hello VERSION world"), cleaned)
+
+        // Multi-byte UTF-8 (Turkish + emoji 4-byte code points) split without corrupting surrogate pairs
+        val longMultibyte = "şğiöüç😀".repeat(80)
+        val chunks = BanchoIrcClient.chunkPrivMsgLines(longMultibyte, maxUtf8Bytes = 64, maxLines = 20)
+        assertTrue(chunks.size > 1)
+        assertTrue(chunks.all { it.toByteArray(Charsets.UTF_8).size <= 64 })
+        assertEquals(longMultibyte, chunks.joinToString(""))
+
+        // Caps total line count
+        val manyLines = (1..25).joinToString("\n") { "line $it" }
+        val capped = BanchoIrcClient.chunkPrivMsgLines(manyLines, maxUtf8Bytes = 400, maxLines = 10)
+        assertEquals(10, capped.size)
+        assertEquals("line 1", capped.first())
+        assertEquals("line 10", capped.last())
+    }
 }

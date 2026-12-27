@@ -192,11 +192,13 @@ class OsuApiPoller internal constructor(
                 refreshRateLimitedUntilMillis = 0L
                 val expiresInSec = refreshed.expiresIn.coerceAtLeast(60L)
                 val newExpiresAt = System.currentTimeMillis() + (expiresInSec * 1000L)
-                prefs.updateOAuthTokens(
-                    accessToken = newAccess,
-                    refreshToken = refreshed.refreshToken?.takeIf { it.isNotBlank() } ?: tokens.refreshToken,
-                    expiresAtMillis = newExpiresAt
-                )
+                withContext(NonCancellable) {
+                    prefs.updateOAuthTokens(
+                        accessToken = newAccess,
+                        refreshToken = refreshed.refreshToken?.takeIf { it.isNotBlank() } ?: tokens.refreshToken,
+                        expiresAtMillis = newExpiresAt
+                    )
+                }
                 "Bearer $newAccess"
             }
         } catch (ce: CancellationException) {
@@ -268,12 +270,8 @@ class OsuApiPoller internal constructor(
                 created.invokeOnCompletion {
                     inFlightGetRequests.remove(key, created)
                 }
-                return try {
-                    created.await()
-                } catch (t: Throwable) {
-                    inFlightGetRequests.remove(key, created)
-                    throw t
-                }
+                created.start()
+                return created.await()
             } else {
                 created.cancel()
             }
@@ -326,6 +324,8 @@ class OsuApiPoller internal constructor(
             }
             if (e.code() == 429) {
                 val waitMs = parseRetryAfterMillis(e)
+                val limitUntil = System.currentTimeMillis() + waitMs
+                apiRateLimitedUntilMillis = maxOf(apiRateLimitedUntilMillis, limitUntil)
                 if (waitMs <= MAX_INLINE_429_RETRY_MS) {
                     delay(waitMs)
                     try {
@@ -438,7 +438,8 @@ class OsuApiPoller internal constructor(
                 404 -> OsuApiException(404, "Requested osu! resource was not found (404).", t)
                 429 -> {
                     val waitMs = parseRetryAfterMillis(t)
-                    apiRateLimitedUntilMillis = System.currentTimeMillis() + waitMs
+                    val limitUntil = System.currentTimeMillis() + waitMs
+                    apiRateLimitedUntilMillis = maxOf(apiRateLimitedUntilMillis, limitUntil)
                     val waitSec = ((waitMs + 999L) / 1000L).coerceAtLeast(1L)
                     OsuApiException(429, "osu! API rate limit reached (429). Retry in ${waitSec}s.", t)
                 }

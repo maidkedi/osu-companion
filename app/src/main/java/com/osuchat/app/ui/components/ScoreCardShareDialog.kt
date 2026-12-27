@@ -3,6 +3,7 @@ package com.osuchat.app.ui.components
 import android.content.Intent
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -186,7 +187,7 @@ fun ScoreCardShareDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isUploading && !isSaving) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -203,12 +204,13 @@ fun ScoreCardShareDialog(
                 OsuSheetTopBar(
                     title = "Share score card",
                     subtitle = "${score.beatmapTitle} [${score.beatmapVersion}]",
-                    onClose = onDismiss
+                    onClose = { if (!isUploading && !isSaving) onDismiss() }
                 )
 
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut))
                         .padding(OsuSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
                 ) {

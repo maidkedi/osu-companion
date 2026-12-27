@@ -26,6 +26,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 data class OsuTrackStatEntryDto(
@@ -52,10 +53,18 @@ class OsuTrackRepository internal constructor(
     private val todayUtc: () -> LocalDate = { LocalDate.now(ZoneOffset.UTC) }
 ) {
     @Inject
-    constructor(gson: Gson) : this(
+    constructor(
+        gson: Gson,
+        @Named("lightweight") okHttpClient: OkHttpClient
+    ) : this(
         gson = gson,
         baseUrl = DEFAULT_BASE_URL,
-        client = buildStandaloneClient()
+        client = okHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
     )
 
     private data class HistoryCacheEntry(
@@ -386,15 +395,6 @@ class OsuTrackRepository internal constructor(
                 ?: runCatching {
                     LocalDate.parse(trimmed).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
                 }.getOrNull()
-        }
-
-        private fun buildStandaloneClient(): OkHttpClient {
-            return OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .build()
         }
     }
 }

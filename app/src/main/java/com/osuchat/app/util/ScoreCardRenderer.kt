@@ -35,6 +35,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.text.NumberFormat
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -57,49 +58,52 @@ class ScoreCardRenderer @Inject constructor(
 ) {
 
     suspend fun renderScoreCard(score: OsuScoreItem): Result<RenderedScoreCard> = withContext(Dispatchers.IO) {
+        var coverBitmap: Bitmap? = null
+        var avatarBitmap: Bitmap? = null
+        var bitmap: Bitmap? = null
         try {
-            val ifFcDeferredAndImages = coroutineScope {
+            val ifFcPp = coroutineScope {
                 val ifFcDeferred = async { computeIfFcPp(score) }
-                val coverDeferred = async { loadSoftwareBitmap(resolveCoverUrl(score)) }
-                val avatarDeferred = async { loadSoftwareBitmap(resolveAvatarUrl(score)) }
-                Triple(ifFcDeferred.await(), coverDeferred.await(), avatarDeferred.await())
+                val coverDeferred = async { loadSoftwareBitmap(resolveCoverUrl(score), maxSize = CARD_WIDTH) }
+                val avatarDeferred = async { loadSoftwareBitmap(resolveAvatarUrl(score), maxSize = AVATAR_DECODE_SIZE) }
+                coverBitmap = coverDeferred.await()
+                avatarBitmap = avatarDeferred.await()
+                ifFcDeferred.await()
             }
-            val (ifFcPp, coverBitmap, avatarBitmap) = ifFcDeferredAndImages
 
-            val bitmap = Bitmap.createBitmap(CARD_WIDTH, CARD_HEIGHT, Bitmap.Config.ARGB_8888)
-            try {
-                val canvas = Canvas(bitmap)
-                drawScoreCard(
-                    canvas = canvas,
-                    score = score,
-                    ifFcPp = ifFcPp,
-                    coverBitmap = coverBitmap,
-                    avatarBitmap = avatarBitmap
-                )
-                val outDir = File(context.cacheDir, SCORE_CARDS_DIR).apply { mkdirs() }
-                pruneOldCards(outDir, maxKeep = 9)
-                val safeId = score.id.takeIf { it > 0L } ?: System.currentTimeMillis()
-                val outFile = File(outDir, "score_${safeId}_${System.currentTimeMillis()}.png")
-                FileOutputStream(outFile).use { fos ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                }
-                Result.success(
-                    RenderedScoreCard(
-                        file = outFile,
-                        width = CARD_WIDTH,
-                        height = CARD_HEIGHT,
-                        ifFcPp = ifFcPp
-                    )
-                )
-            } finally {
-                if (!bitmap.isRecycled) bitmap.recycle()
-                if (coverBitmap != null && !coverBitmap.isRecycled) coverBitmap.recycle()
-                if (avatarBitmap != null && !avatarBitmap.isRecycled) avatarBitmap.recycle()
+            val canvasBitmap = Bitmap.createBitmap(CARD_WIDTH, CARD_HEIGHT, Bitmap.Config.ARGB_8888)
+            bitmap = canvasBitmap
+            val canvas = Canvas(canvasBitmap)
+            drawScoreCard(
+                canvas = canvas,
+                score = score,
+                ifFcPp = ifFcPp,
+                coverBitmap = coverBitmap,
+                avatarBitmap = avatarBitmap
+            )
+            val outDir = File(context.cacheDir, SCORE_CARDS_DIR).apply { mkdirs() }
+            pruneOldCards(outDir, maxKeep = 9)
+            val safeId = score.id.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val outFile = File(outDir, "score_${safeId}_${System.currentTimeMillis()}.png")
+            FileOutputStream(outFile).use { fos ->
+                canvasBitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
+            Result.success(
+                RenderedScoreCard(
+                    file = outFile,
+                    width = CARD_WIDTH,
+                    height = CARD_HEIGHT,
+                    ifFcPp = ifFcPp
+                )
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        } finally {
+            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            coverBitmap?.let { if (!it.isRecycled) it.recycle() }
+            avatarBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -122,13 +126,18 @@ class ScoreCardRenderer @Inject constructor(
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: error("Could not create MediaStore entry")
-                resolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out) }
-                } ?: error("Could not open gallery output stream")
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                uri
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out) }
+                    } ?: error("Could not open gallery output stream")
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    uri
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
             } else {
                 val picturesDir = File(
                     context.getExternalFilesDir(Environment.DIRECTORY_PICTURES),
@@ -177,26 +186,21 @@ class ScoreCardRenderer @Inject constructor(
         return fcPp
     }
 
-    private suspend fun loadSoftwareBitmap(url: String?): Bitmap? {
+    private suspend fun loadSoftwareBitmap(url: String?, maxSize: Int = CARD_WIDTH): Bitmap? {
         val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return runCatching {
             val req = ImageRequest.Builder(context)
                 .data(cleanUrl)
                 .allowHardware(false)
-                .size(1200)
+                .size(maxSize)
                 .build()
             val result = imageLoader.execute(req) as? SuccessResult ?: return null
             val drawable = result.drawable
             if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                val src = drawable.bitmap
-                if (src.config == Bitmap.Config.ARGB_8888) {
-                    src.copy(Bitmap.Config.ARGB_8888, false)
-                } else {
-                    src.copy(Bitmap.Config.ARGB_8888, false)
-                }
+                drawable.bitmap.copy(Bitmap.Config.ARGB_8888, false)
             } else {
-                val w = drawable.intrinsicWidth.coerceIn(64, 1200)
-                val h = drawable.intrinsicHeight.coerceIn(64, 630)
+                val w = drawable.intrinsicWidth.coerceIn(64, maxSize)
+                val h = drawable.intrinsicHeight.coerceIn(64, minOf(maxSize, CARD_HEIGHT))
                 val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 val c = Canvas(out)
                 drawable.setBounds(0, 0, w, h)
@@ -614,7 +618,8 @@ class ScoreCardRenderer @Inject constructor(
     private fun formatCardDate(iso: String?): String {
         val clean = iso?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
         return runCatching {
-            val instant = Instant.parse(clean)
+            val instant = runCatching { OffsetDateTime.parse(clean).toInstant() }
+                .getOrElse { Instant.parse(clean) }
             DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.US)
                 .withZone(ZoneId.systemDefault())
                 .format(instant)
@@ -633,6 +638,7 @@ class ScoreCardRenderer @Inject constructor(
     companion object {
         const val CARD_WIDTH = 1200
         const val CARD_HEIGHT = 630
+        private const val AVATAR_DECODE_SIZE = 160
         private const val SCORE_CARDS_DIR = "score_cards"
     }
 }

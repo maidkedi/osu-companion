@@ -30,7 +30,16 @@ object BeatmapUrlParser {
     )
 
     private val GENERAL_IMAGE_CANDIDATE_REGEX = Regex(
-        """(?:https?://|(?:^|(?<![A-Za-z0-9.-]))(?:(?:litter|files)\.catbox\.moe|(?:[a-z0-9-]+\.)?uguu\.se|tmpfiles\.org/dl|0x0\.st)/)[^\s<>\[\]()'"]+""",
+        """(?:https://|(?:^|(?<![A-Za-z0-9./-]))(?:(?:litter|files)\.catbox\.moe|(?:[a-z0-9-]+\.)?uguu\.se|tmpfiles\.org/dl|0x0\.st)/)[^\s<>\[\]()'"]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // osu! in-game screenshot links:
+    // https://osu.ppy.sh/ss/19876543
+    // https://osu.ppy.sh/ss/19876543/a1b2c3d4[.jpg|.png|.webp][?query]
+    // Also matches schemeless hosts (upgraded to https://); explicit http:// never matches.
+    private val OSU_SCREENSHOT_URL_REGEX = Regex(
+        """(?:^|(?<![A-Za-z0-9./-]))(?:https://)?(?:osu|old)\.ppy\.sh/ss/(\d+)(?:/([A-Za-z0-9_-]+))?(\.(?:jpe?g|png|webp))?(\?[^\s<>\[\]()'"]*)?(?![A-Za-z0-9_-])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -164,25 +173,35 @@ object BeatmapUrlParser {
         val results = mutableListOf<String>()
         val sanitizedText = text.replace("\r", "").replace("\n", " ")
 
+        val candidates = mutableListOf<Pair<Int, String>>()
         for (match in GENERAL_IMAGE_CANDIDATE_REGEX.findAll(sanitizedText)) {
-            val cleaned = match.value
+            candidates += match.range.first to match.value
+        }
+        for (match in OSU_SCREENSHOT_URL_REGEX.findAll(sanitizedText)) {
+            if (match.groupValues[1].isEmpty()) continue
+            candidates += match.range.first to match.value
+        }
+
+        for ((_, raw) in candidates.sortedBy { it.first }) {
+            val cleaned = raw
                 .trimStart('[', '(', '<', '"', '\'', ' ')
                 .trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'', ' ')
             if (cleaned.isBlank()) continue
-            val normalized = if (cleaned.startsWith("http://", ignoreCase = true) ||
-                cleaned.startsWith("https://", ignoreCase = true)
-            ) {
-                cleaned
-            } else {
-                "https://$cleaned"
+            val normalized = when {
+                cleaned.startsWith("https://", ignoreCase = true) -> cleaned
+                cleaned.startsWith("http://", ignoreCase = true) -> continue
+                else -> "https://$cleaned"
             }
-            if (!isDirectImageUrl(normalized)) continue
+            if (!isDirectImageUrl(normalized) && !isOsuScreenshotUrl(normalized)) continue
             if (seen.add(normalized)) {
                 results.add(normalized)
             }
         }
         return results
     }
+
+    private fun isOsuScreenshotUrl(url: String): Boolean =
+        OSU_SCREENSHOT_URL_REGEX.matches(url)
 
     private fun isDirectImageUrl(url: String): Boolean {
         val withoutScheme = url.substringAfter("://", "")

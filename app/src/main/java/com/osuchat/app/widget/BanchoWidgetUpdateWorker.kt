@@ -173,19 +173,30 @@ class BanchoWidgetUpdateWorker(
             }
 
             val avatarUrl = updatedSnapshot.avatarUrl
-            val bitmap = if (!avatarUrl.isNullOrBlank() && !isStopped) {
+            val cachedFile = BanchoStatsWidget.avatarCacheFile(applicationContext)
+            val cachedUrl = BanchoStatsWidget.readCachedAvatarUrl(applicationContext)
+            val hasFreshAvatarCache = !avatarUrl.isNullOrBlank() &&
+                avatarUrl == cachedUrl &&
+                cachedFile.exists() &&
+                cachedFile.length() > 0L
+            val bitmap = if (hasFreshAvatarCache) {
+                BanchoStatsWidget.loadCachedAvatarBitmap(applicationContext)
+                    ?: downloadAndCacheCircularAvatar(okHttpClient, avatarUrl!!)
+            } else if (!avatarUrl.isNullOrBlank() && !isStopped) {
                 downloadAndCacheCircularAvatar(okHttpClient, avatarUrl)
                     ?: BanchoStatsWidget.loadCachedAvatarBitmap(applicationContext)
             } else {
                 BanchoStatsWidget.loadCachedAvatarBitmap(applicationContext)
             }
 
-            if (isStopped) {
+            try {
+                if (isStopped) {
+                    return@withContext Result.success()
+                }
+                BanchoStatsWidget.renderSnapshotToAllWidgets(applicationContext, updatedSnapshot, bitmap)
+            } finally {
                 if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
-                return@withContext Result.success()
             }
-
-            BanchoStatsWidget.renderSnapshotToAllWidgets(applicationContext, updatedSnapshot, bitmap)
             Result.success()
         } catch (ce: CancellationException) {
             throw ce
@@ -300,6 +311,7 @@ class BanchoWidgetUpdateWorker(
                             tempFile.copyTo(targetFile, overwrite = true)
                             tempFile.delete()
                         }
+                        BanchoStatsWidget.writeCachedAvatarUrl(applicationContext, url)
                     } else {
                         tempFile.delete()
                     }

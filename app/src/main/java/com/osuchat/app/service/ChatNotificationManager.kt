@@ -125,11 +125,11 @@ class ChatNotificationManager @Inject constructor(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val disconnectIntent = PendingIntent.getService(
+        val disconnectIntent = PendingIntent.getBroadcast(
             context,
             REQUEST_CODE_DISCONNECT,
-            Intent(context, ChatConnectionService::class.java).apply {
-                action = ChatConnectionService.ACTION_DISCONNECT
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                action = NotificationActionReceiver.ACTION_DISCONNECT_NOTIFICATION
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -272,6 +272,16 @@ class ChatNotificationManager @Inject constructor(
             .setAllowGeneratedReplies(true)
             .build()
 
+        val dismissPendingIntent = PendingIntent.getBroadcast(
+            context,
+            notificationId xor 0x5A5A,
+            Intent(context, NotificationActionReceiver::class.java).apply {
+                action = NotificationActionReceiver.ACTION_DISMISS_CHANNEL_NOTIFICATION
+                putExtra(NotificationActionReceiver.EXTRA_CHANNEL_ID, channel.id)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setStyle(style)
@@ -280,6 +290,7 @@ class ChatNotificationManager @Inject constructor(
             .setAutoCancel(true)
             .setGroup(GROUP_KEY_MESSAGES)
             .setContentIntent(openChatIntent)
+            .setDeleteIntent(dismissPendingIntent)
             .addAction(replyAction)
             .addPerson(senderPerson)
 
@@ -330,16 +341,21 @@ class ChatNotificationManager @Inject constructor(
         notificationManager.notify(resolvedId, failureNotification)
     }
 
+    fun onChannelNotificationDismissed(channelId: String) {
+        recentMessagesByChannel.remove(channelId)
+    }
+
     fun clearChannelNotifications(channelId: String) {
         recentMessagesByChannel.remove(channelId)
         val notificationId = channelNotificationId(channelId)
         notificationManager.cancel(notificationId)
 
-        val hasRemainingGroupNotifications = notificationManager.activeNotifications.any { sbn ->
+        val active = runCatching { notificationManager.activeNotifications }.getOrNull()
+        val hasRemainingGroupNotifications = active?.any { sbn ->
             sbn.id != SUMMARY_NOTIFICATION_ID &&
                 sbn.id != SERVICE_NOTIFICATION_ID &&
                 sbn.notification.group == GROUP_KEY_MESSAGES
-        }
+        } ?: false
         if (!hasRemainingGroupNotifications) {
             notificationManager.cancel(SUMMARY_NOTIFICATION_ID)
         }
@@ -347,9 +363,10 @@ class ChatNotificationManager @Inject constructor(
 
     fun clearAllChatNotifications() {
         recentMessagesByChannel.clear()
-        notificationManager.activeNotifications
-            .filter { it.id != SERVICE_NOTIFICATION_ID }
-            .forEach { notificationManager.cancel(it.id) }
+        runCatching { notificationManager.activeNotifications }
+            .getOrNull()
+            ?.filter { it.id != SERVICE_NOTIFICATION_ID }
+            ?.forEach { notificationManager.cancel(it.id) }
         notificationManager.cancel(SUMMARY_NOTIFICATION_ID)
     }
 

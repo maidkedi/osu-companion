@@ -1,7 +1,9 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,23 +108,25 @@ fun OsuScoreCard(
     onClick: (() -> Unit)? = null
 ) {
     val surfaces = LocalOsuSurfaces.current
-    val outerShape = RoundedCornerShape(if (embedded) OsuRadius.md else OsuRadius.lg)
+    val outerShape = RoundedCornerShape(if (embedded) OsuRadius.md else 16.dp)
     val coverShape = RoundedCornerShape(OsuRadius.md)
     val containerColor = if (embedded) {
         MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
+        surfaces.surfaceDefault
     }
+    val cardInteraction = remember { MutableInteractionSource() }
 
     Surface(
         shape = outerShape,
         color = containerColor,
-        border = if (embedded) null else osuHairlineBorder(),
+        border = null,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier
             .fillMaxWidth()
-            .let { base -> if (onClick != null) base.clickable(onClick = onClick) else base }
+            .osuPressScale(interactionSource = cardInteraction)
+            .let { base -> if (onClick != null) base.clickable(interactionSource = cardInteraction, indication = LocalIndication.current, onClick = onClick) else base }
     ) {
         Row(
             modifier = Modifier
@@ -191,15 +196,17 @@ fun OsuScoreCard(
                                 modifier = Modifier.weight(1f, fill = false)
                             )
                         }
-                        val metricMeta = listOfNotNull(starsText, modsText).joinToString(" ")
-                        if (metricMeta.isNotEmpty()) {
+                        if (starsText != null) {
                             Text(
-                                text = metricMeta,
+                                text = starsText,
                                 style = MaterialTheme.typography.labelSmall.tnum(),
                                 color = surfaces.textMuted,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                        }
+                        if (modsText != null) {
+                            OsuMicroTag(text = modsText, isNumeric = true)
                         }
                     }
                 }
@@ -216,8 +223,9 @@ fun OsuScoreCard(
                     }
                     Text(
                         text = accText,
-                        style = MaterialTheme.typography.labelSmall.tnum(),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium.tnum(),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -233,8 +241,8 @@ fun OsuScoreCard(
                         ?: if (!score.passed) "Fail" else "—"
                     Text(
                         text = ppText,
-                        style = MaterialTheme.typography.labelMedium.tnum(),
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleSmall.tnum(),
+                        fontWeight = FontWeight.Bold,
                         color = if (!score.passed) {
                             MaterialTheme.colorScheme.error
                         } else {
@@ -262,7 +270,7 @@ fun OsuScoreCard(
             if (onShareToChat != null) {
                 IconButton(
                     onClick = { onShareToChat(score) },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Share,

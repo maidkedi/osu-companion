@@ -18,6 +18,7 @@ object MappoolBulkParser {
     private val SLOT_PAIR_REGEX = Regex("""^([A-Za-z]{2,8}\d{0,2})(?:[\s\t:|,\-]+)(.+)$""")
     private val SLOT_PREFIX_REGEX = Regex("""^([A-Za-z]+)""")
     private val TOKEN_SPLIT_REGEX = Regex("""[\s\t,|]+""")
+    private val EXPLICIT_MOD_SPLIT_REGEX = Regex("""[\s,+]+""")
     private val ANY_NUMBER_REGEX = Regex("""\b(\d+)\b""")
     private val EXPLICIT_MOD_TOKENS = setOf(
         "NF", "EZ", "HD", "HR", "SD", "DT", "HT", "NC", "FL", "SO", "PF", "FREEMOD", "FM", "NONE", "V2", "CL"
@@ -148,7 +149,7 @@ object MappoolBulkParser {
         val tabCols = segment.split('\t').map { it.trim() }.filter { it.isNotEmpty() }
         if (tabCols.size >= 2) {
             val candidate = tabCols.last()
-            val modTokens = candidate.split(Regex("""[\s,+]+"""))
+            val modTokens = candidate.split(EXPLICIT_MOD_SPLIT_REGEX)
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
             if (modTokens.isNotEmpty() && modTokens.all { it.uppercase(Locale.ROOT) in EXPLICIT_MOD_TOKENS }) {
@@ -159,9 +160,10 @@ object MappoolBulkParser {
     }
 
     private fun extractBeatmapId(segment: String): Long? {
-        BeatmapUrlParser.extractBeatmapLinks(segment)
-            .firstOrNull()
-            ?.let { link -> return link.beatmapId ?: link.beatmapsetId }
+        val beatmapLinks = BeatmapUrlParser.extractBeatmapLinks(segment)
+        if (beatmapLinks.isNotEmpty()) {
+            return beatmapLinks.firstNotNullOfOrNull { it.beatmapId }
+        }
 
         val numericTokens = segment.split(TOKEN_SPLIT_REGEX)
             .mapNotNull { token ->

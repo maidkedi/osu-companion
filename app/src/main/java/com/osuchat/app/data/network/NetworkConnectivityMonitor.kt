@@ -44,7 +44,7 @@ class NetworkConnectivityMonitor @Inject constructor(
                 val wasOnline = _isOnline.value
                 val prevHandle = currentNetworkHandle
                 currentNetworkHandle = handle
-                if (mask != 0) {
+                if (prevHandle != handle || mask != 0) {
                     lastTransportMask = mask
                 }
                 wasOnline && prevHandle != null && prevHandle != handle

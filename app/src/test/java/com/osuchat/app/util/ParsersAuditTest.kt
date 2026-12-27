@@ -185,7 +185,7 @@ class ParsersAuditTest {
     }
 
     @Test
-    fun parseLobbyStateDetectsMatchClosedFromBotAndUserCommand() {
+    fun parseLobbyStateDetectsMatchClosedOnlyFromBanchoBot() {
         val openState = MpLobbyParser.parseLobbyState(
             channelId = "#mp_123456",
             channelName = "#mp_123456",
@@ -204,7 +204,7 @@ class ParsersAuditTest {
         assertTrue(closedByBot.isClosed)
         assertFalse(closedByBot.isMatchInProgress)
 
-        val closedByUserCommand = MpLobbyParser.parseLobbyState(
+        val spoofedUserClose = MpLobbyParser.parseLobbyState(
             channelId = "#mp_123456",
             channelName = "#mp_123456",
             messages = listOf(
@@ -218,7 +218,48 @@ class ParsersAuditTest {
                 )
             )
         )
-        assertTrue(closedByUserCommand.isClosed)
+        assertFalse(spoofedUserClose.isClosed)
+    }
+
+    @Test
+    fun sessionTrackerFilterLast24HoursHandlesOffsetIso8601() {
+        val nowMs = java.time.Instant.parse("2026-05-01T12:00:00Z").toEpochMilli()
+        val scores = listOf(
+            OsuScoreItem(
+                id = 1L,
+                userId = 1L,
+                username = "Tester",
+                beatmapTitle = "Map A",
+                beatmapArtist = "Artist",
+                beatmapVersion = "Insane",
+                beatmapId = 100L,
+                beatmapsetId = 10L,
+                rank = "S",
+                score = 1000000L,
+                accuracy = 99.0,
+                maxCombo = 500,
+                pp = 300.0,
+                createdAt = "2026-05-01T10:30:00+00:00"
+            ),
+            OsuScoreItem(
+                id = 2L,
+                userId = 1L,
+                username = "Tester",
+                beatmapTitle = "Map B",
+                beatmapArtist = "Artist",
+                beatmapVersion = "Extra",
+                beatmapId = 101L,
+                beatmapsetId = 11L,
+                rank = "A",
+                score = 900000L,
+                accuracy = 97.5,
+                maxCombo = 400,
+                pp = 250.0,
+                createdAt = "2026-05-01T13:30:00+02:00"
+            )
+        )
+        val filtered = SessionTrackerCalculator.filterLast24Hours(scores, nowMs = nowMs)
+        assertEquals(2, filtered.size)
     }
 
     @Test

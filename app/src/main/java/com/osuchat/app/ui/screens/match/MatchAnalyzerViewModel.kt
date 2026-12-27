@@ -24,9 +24,12 @@ import com.osuchat.app.util.BeatmapUrlParser
 import com.osuchat.app.util.MatchAnalyzerCalculator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,8 +37,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -128,16 +134,22 @@ class MatchAnalyzerViewModel @Inject constructor(
     private val _effects = MutableSharedFlow<MatchAnalyzerEffect>(extraBufferCapacity = 8)
     val effects: SharedFlow<MatchAnalyzerEffect> = _effects.asSharedFlow()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val computedAnalyticsFlow: Flow<MatchComputedAnalytics?> = localState
+        .map { it.report to it.warmupGameIds }
+        .distinctUntilChanged()
+        .mapLatest { (report, warmupIds) ->
+            report?.let { MatchAnalyzerCalculator.compute(it, warmupIds) }
+        }
+        .flowOn(Dispatchers.Default)
+
     val uiState: StateFlow<MatchAnalyzerUiState> = combine(
         localState,
+        computedAnalyticsFlow,
         chatRepository.settings,
         chatRepository.savedBeatmaps.map { items -> items.map { it.beatmapId }.toSet() },
         chatRepository.trackedAlertConfigs
-    ) { local, settings, savedIds, trackedAlertConfigs ->
-        val report = local.report
-        val computed = report?.let {
-            MatchAnalyzerCalculator.compute(it, local.warmupGameIds)
-        }
+    ) { local, computed, settings, savedIds, trackedAlertConfigs ->
         MatchAnalyzerUiState(
             matchId = matchId,
             activeTab = local.activeTab,

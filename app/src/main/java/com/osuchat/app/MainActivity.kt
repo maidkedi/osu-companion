@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -115,10 +116,12 @@ import com.osuchat.app.util.AppShortcutManager
 import com.osuchat.app.util.ExternalOsuTarget
 import com.osuchat.app.util.OsuIntentRouter
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
@@ -324,12 +327,11 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_AUTO_CONNECT)
             setIntent(intent)
             lifecycleScope.launch {
-                chatRepository.clearConnectionError()
-                chatRepository.setExplicitlyDisconnected(false)
                 val settings = chatRepository.settings.first()
                 val ready = settings.authMode == AuthMode.IRC ||
                     (settings.authMode == AuthMode.OAUTH_V2 && settings.hasIrcPassword)
-                if (ready) {
+                if (ready && !settings.isExplicitlyDisconnected) {
+                    chatRepository.clearConnectionError()
                     ChatConnectionService.start(this@MainActivity)
                     chatRepository.reconnectIfAuthenticated()
                 }
@@ -367,17 +369,28 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val openChannel = intent.getStringExtra(EXTRA_OPEN_CHANNEL_ID)
-            ?: intent.getStringExtra(AppShortcutManager.EXTRA_CHANNEL_ID)
+        val openChannel = if (!launchedFromHistory) {
+            intent.getStringExtra(EXTRA_OPEN_CHANNEL_ID)
+                ?: intent.getStringExtra(AppShortcutManager.EXTRA_CHANNEL_ID)
+        } else {
+            null
+        }
         if (!openChannel.isNullOrBlank()) {
             handledSpecialIntent = true
             intent.removeExtra(EXTRA_OPEN_CHANNEL_ID)
             intent.removeExtra(AppShortcutManager.EXTRA_CHANNEL_ID)
             setIntent(intent)
-            deepLinkChannelId.value = openChannel
+            val cleanChannel = openChannel.trim()
+            if (isValidOpenChannelId(cleanChannel)) {
+                deepLinkChannelId.value = cleanChannel
+            }
         }
 
-        val shortcutAction = intent.getStringExtra(AppShortcutManager.EXTRA_SHORTCUT_ACTION)
+        val shortcutAction = if (!launchedFromHistory) {
+            intent.getStringExtra(AppShortcutManager.EXTRA_SHORTCUT_ACTION)
+        } else {
+            null
+        }
         if (!shortcutAction.isNullOrBlank()) {
             handledSpecialIntent = true
             intent.removeExtra(AppShortcutManager.EXTRA_SHORTCUT_ACTION)
@@ -395,6 +408,12 @@ class MainActivity : ComponentActivity() {
                 pendingExternalTarget.value = externalTarget
             }
         }
+    }
+
+    private fun isValidOpenChannelId(channelId: String): Boolean {
+        if (channelId.length !in 2..80) return false
+        if (channelId.contains("..") || channelId.any { it.isISOControl() }) return false
+        return channelId.startsWith("#") || channelId.startsWith("dm:", ignoreCase = true)
     }
 
     companion object {
@@ -493,13 +512,15 @@ private fun OsuChatRootNavigation(
         }
     }
 
-    LaunchedEffect(pendingOpenChannelId, isAuthenticated, isWideScreen) {
-        if (isAuthenticated && !pendingOpenChannelId.isNullOrBlank()) {
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+
+    LaunchedEffect(pendingOpenChannelId, isAuthenticated, isWideScreen, currentRoute) {
+        if (isAuthenticated && !pendingOpenChannelId.isNullOrBlank() && currentRoute != null) {
             if (isWideScreen) {
                 twoPaneChannelId = pendingOpenChannelId
                 twoPaneFocusMessageId = null
-                val destRoute = navController.currentDestination?.route
-                if (destRoute != null && destRoute != Routes.HOME) {
+                if (currentRoute != Routes.HOME) {
                     navController.navigate(Routes.HOME) {
                         popUpTo(Routes.HOME) { inclusive = false }
                         launchSingleTop = true
@@ -550,9 +571,6 @@ private fun OsuChatRootNavigation(
             block()
         }
     }
-
-    val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = navBackStackEntry?.destination?.route
 
     LaunchedEffect(isWideScreen, currentRoute) {
         if (isWideScreen && currentRoute == Routes.CHAT) {
@@ -1149,7 +1167,8 @@ private fun CloudflareVerificationDialog(
     LaunchedEffect(challengeUrl) {
         while (isActive && !resolvedOnce.get()) {
             delay(500L)
-            if (hasFreshCfClearance()) {
+            val verified = withContext(Dispatchers.IO) { hasFreshCfClearance() }
+            if (verified) {
                 completeVerified()
                 break
             }
@@ -1161,6 +1180,7 @@ private fun CloudflareVerificationDialog(
             webViewRef?.let { wv ->
                 runCatching {
                     wv.stopLoading()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
                     wv.destroy()
                 }
             }
@@ -1228,7 +1248,6 @@ private fun CloudflareVerificationDialog(
                                     .replace(Regex("""Version/\d+\.\d+\s*"""), "")
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
-                                settings.databaseEnabled = true
                                 webViewClient = object : WebViewClient() {
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)

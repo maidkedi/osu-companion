@@ -30,7 +30,6 @@ class ImageUploadAndParserTest {
         assertEquals(
             listOf(
                 "https://litter.catbox.moe/abc123.jpg",
-                "http://0x0.st/XyZ9",
                 "https://example.com/screen.PNG?size=large",
                 "https://cdn.example.org/clip.webp",
                 "https://cdn.example.org/anim.gif"
@@ -94,6 +93,54 @@ class ImageUploadAndParserTest {
                 currentUsername = "main_nick",
                 currentIrcUsername = "Alt IRC Nick"
             )
+        )
+    }
+
+    @Test
+    fun extractImageUrls_recognizesOsuInGameScreenshotLinks() {
+        val text = listOf(
+            "https://osu.ppy.sh/ss/19876543/a1b2",
+            "https://osu.ppy.sh/ss/19876543",
+            "(https://osu.ppy.sh/ss/19876543/a1b2).",
+            "https://osu.ppy.sh/ss/19876543/a1b2c3d4.webp?size=large",
+            "osu.ppy.sh/ss/5555555"
+        ).joinToString(" ")
+
+        assertEquals(
+            listOf(
+                "https://osu.ppy.sh/ss/19876543/a1b2",
+                "https://osu.ppy.sh/ss/19876543",
+                "https://osu.ppy.sh/ss/19876543/a1b2c3d4.webp?size=large",
+                "https://osu.ppy.sh/ss/5555555"
+            ),
+            BeatmapUrlParser.extractImageUrls(text)
+        )
+    }
+
+    @Test
+    fun extractImageUrls_rejectsBareOsuScreenshotPathAndInsecureScheme() {
+        assertTrue(BeatmapUrlParser.extractImageUrls("https://osu.ppy.sh/ss/").isEmpty())
+        assertTrue(BeatmapUrlParser.extractImageUrls("https://osu.ppy.sh/ss/abc").isEmpty())
+        assertTrue(BeatmapUrlParser.extractImageUrls("http://osu.ppy.sh/ss/19876543/a1b2").isEmpty())
+    }
+
+    @Test
+    fun extractImageUrls_deduplicatesOsuScreenshotLinksPreservingOrder() {
+        val text = listOf(
+            "https://osu.ppy.sh/ss/19876543",
+            "https://osu.ppy.sh/ss/19876543",
+            "https://litter.catbox.moe/abc.jpg",
+            "https://osu.ppy.sh/ss/19876543/a1b2",
+            "https://litter.catbox.moe/abc.jpg"
+        ).joinToString(" ")
+
+        assertEquals(
+            listOf(
+                "https://osu.ppy.sh/ss/19876543",
+                "https://litter.catbox.moe/abc.jpg",
+                "https://osu.ppy.sh/ss/19876543/a1b2"
+            ),
+            BeatmapUrlParser.extractImageUrls(text)
         )
     }
 

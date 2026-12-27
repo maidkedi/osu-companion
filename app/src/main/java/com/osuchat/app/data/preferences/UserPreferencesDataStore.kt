@@ -2,6 +2,7 @@ package com.osuchat.app.data.preferences
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -36,7 +37,10 @@ import java.security.KeyStore
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
+import javax.crypto.IllegalBlockSizeException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -51,6 +55,11 @@ interface OAuthTokenStore {
     suspend fun clearOAuthTokens()
 }
 
+class CredentialEncryptionException(
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
 internal object CredentialCipher {
     private const val ENCRYPTED_PREFIX = "enc:v1:"
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -59,6 +68,12 @@ internal object CredentialCipher {
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
 
+    sealed interface DecryptResult {
+        data class Success(val plaintext: String) : DecryptResult
+        data object PermanentFailure : DecryptResult
+        data object TransientFailure : DecryptResult
+    }
+
     @Volatile
     private var cachedKeystoreKey: SecretKey? = null
 
@@ -66,20 +81,42 @@ internal object CredentialCipher {
 
     fun encrypt(plaintext: String, keyOverride: SecretKey? = null): String {
         if (plaintext.isEmpty() || isEncrypted(plaintext)) return plaintext
-        val firstKey = keyOverride ?: getOrCreateKeystoreKey() ?: return plaintext
-        encryptWithKey(plaintext, firstKey)?.let { return it }
-        if (keyOverride != null) return plaintext
-        val reloadedKey = getOrCreateKeystoreKey(forceReload = true) ?: return plaintext
-        return encryptWithKey(plaintext, reloadedKey) ?: plaintext
+        val firstKey = keyOverride ?: getOrCreateKeystoreKey()
+        if (firstKey != null) {
+            encryptWithKey(plaintext, firstKey)?.let { return it }
+        }
+        if (keyOverride == null) {
+            val reloadedKey = getOrCreateKeystoreKey(forceReload = true)
+            if (reloadedKey != null) {
+                encryptWithKey(plaintext, reloadedKey)?.let { return it }
+            }
+        }
+        throw CredentialEncryptionException("Failed to encrypt credential with AndroidKeyStore")
     }
 
     fun decrypt(stored: String, keyOverride: SecretKey? = null): String? {
-        if (!isEncrypted(stored)) return stored
-        val firstKey = keyOverride ?: getOrCreateKeystoreKey() ?: return null
-        decryptWithKey(stored, firstKey)?.let { return it }
-        if (keyOverride != null) return null
-        val reloadedKey = getOrCreateKeystoreKey(forceReload = true) ?: return null
-        return decryptWithKey(stored, reloadedKey)
+        return (decryptDetailed(stored, keyOverride) as? DecryptResult.Success)?.plaintext
+    }
+
+    fun decryptDetailed(stored: String, keyOverride: SecretKey? = null): DecryptResult {
+        if (!isEncrypted(stored)) return DecryptResult.Success(stored)
+        val payload = try {
+            Base64.getDecoder().decode(stored.removePrefix(ENCRYPTED_PREFIX))
+        } catch (_: IllegalArgumentException) {
+            return DecryptResult.PermanentFailure
+        }
+        if (payload.size <= IV_BYTES) return DecryptResult.PermanentFailure
+
+        val firstKey = keyOverride ?: getOrCreateKeystoreKey()
+            ?: return DecryptResult.TransientFailure
+        val firstResult = decryptPayloadWithKey(payload, firstKey)
+        if (firstResult is DecryptResult.Success || keyOverride != null) {
+            return firstResult
+        }
+
+        val reloadedKey = getOrCreateKeystoreKey(forceReload = true)
+            ?: return DecryptResult.TransientFailure
+        return decryptPayloadWithKey(payload, reloadedKey)
     }
 
     private fun encryptWithKey(plaintext: String, key: SecretKey): String? = runCatching {
@@ -93,15 +130,25 @@ internal object CredentialCipher {
         ENCRYPTED_PREFIX + Base64.getEncoder().encodeToString(combined)
     }.getOrNull()
 
-    private fun decryptWithKey(stored: String, key: SecretKey): String? = runCatching {
-        val payload = Base64.getDecoder().decode(stored.removePrefix(ENCRYPTED_PREFIX))
-        if (payload.size <= IV_BYTES) return@runCatching null
-        val iv = payload.copyOfRange(0, IV_BYTES)
-        val ciphertext = payload.copyOfRange(IV_BYTES, payload.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-        String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-    }.getOrNull()
+    private fun decryptPayloadWithKey(payload: ByteArray, key: SecretKey): DecryptResult {
+        return try {
+            val iv = payload.copyOfRange(0, IV_BYTES)
+            val ciphertext = payload.copyOfRange(IV_BYTES, payload.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            DecryptResult.Success(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
+        } catch (_: AEADBadTagException) {
+            DecryptResult.PermanentFailure
+        } catch (_: BadPaddingException) {
+            DecryptResult.PermanentFailure
+        } catch (_: IllegalBlockSizeException) {
+            DecryptResult.PermanentFailure
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            DecryptResult.PermanentFailure
+        } catch (_: Throwable) {
+            DecryptResult.TransientFailure
+        }
+    }
 
     @Synchronized
     private fun getOrCreateKeystoreKey(forceReload: Boolean = false): SecretKey? {
@@ -393,7 +440,7 @@ class UserPreferencesDataStore @Inject constructor(
                 prefs[Keys.DEFAULT_TRACKED_TOP_PLAY_LIMIT] ?: TrackedPlayerAlertConfig.DEFAULT_TOP_PLAY_LIMIT
             )
         )
-    }
+    }.distinctUntilChanged()
 
     fun observeChannelWallpaper(channelId: String): Flow<WallpaperConfig?> {
         val prefix = "ch_wp_${channelId.hashCode()}"
@@ -442,8 +489,11 @@ class UserPreferencesDataStore @Inject constructor(
 
         store.edit { prefs ->
             if (config == null) {
-                prefs[kEnabled] = false
+                prefs.remove(kEnabled)
+                prefs.remove(kPreset)
                 prefs.remove(kUri)
+                prefs.remove(kDim)
+                prefs.remove(kBlur)
                 prefs.remove(kScale)
                 prefs.remove(kBiasX)
                 prefs.remove(kBiasY)
@@ -562,9 +612,15 @@ class UserPreferencesDataStore @Inject constructor(
         val rawRefresh = prefs[Keys.OAUTH_REFRESH_TOKEN].orEmpty()
         val expires = prefs[Keys.OAUTH_EXPIRES_AT] ?: 0L
 
-        val access = CredentialCipher.decrypt(rawAccess)
-        val refresh = if (rawRefresh.isEmpty()) "" else CredentialCipher.decrypt(rawRefresh)
-        if (access == null || (rawRefresh.isNotEmpty() && refresh == null)) {
+        val accessResult = CredentialCipher.decryptDetailed(rawAccess)
+        val refreshResult = if (rawRefresh.isEmpty()) {
+            CredentialCipher.DecryptResult.Success("")
+        } else {
+            CredentialCipher.decryptDetailed(rawRefresh)
+        }
+        if (accessResult is CredentialCipher.DecryptResult.PermanentFailure ||
+            refreshResult is CredentialCipher.DecryptResult.PermanentFailure
+        ) {
             store.edit { mutable ->
                 mutable.remove(Keys.OAUTH_ACCESS_TOKEN)
                 mutable.remove(Keys.OAUTH_REFRESH_TOKEN)
@@ -577,20 +633,37 @@ class UserPreferencesDataStore @Inject constructor(
             oauthTokensCacheLoaded = true
             return null
         }
-        val cleanRefresh = refresh.orEmpty()
+        if (accessResult !is CredentialCipher.DecryptResult.Success ||
+            refreshResult !is CredentialCipher.DecryptResult.Success
+        ) {
+            // Transient KeyStore unavailability: keep stored credentials intact for next retry.
+            return cachedOAuthTokens
+        }
+        val access = accessResult.plaintext
+        val cleanRefresh = refreshResult.plaintext
 
         // Transparently migrate legacy plaintext tokens to AndroidKeyStore AES-GCM in-place.
         val needsAccessMigration = access.isNotEmpty() && !CredentialCipher.isEncrypted(rawAccess)
         val needsRefreshMigration = cleanRefresh.isNotEmpty() && !CredentialCipher.isEncrypted(rawRefresh)
         if (needsAccessMigration || needsRefreshMigration) {
-            val encAccess = if (needsAccessMigration) CredentialCipher.encrypt(access) else rawAccess
-            val encRefresh = if (needsRefreshMigration) CredentialCipher.encrypt(cleanRefresh) else rawRefresh
-            if (encAccess != rawAccess || encRefresh != rawRefresh) {
+            val encAccess = if (needsAccessMigration) {
+                runCatching { CredentialCipher.encrypt(access) }.getOrNull()
+            } else {
+                rawAccess
+            }
+            val encRefresh = if (needsRefreshMigration) {
+                runCatching { CredentialCipher.encrypt(cleanRefresh) }.getOrNull()
+            } else {
+                rawRefresh
+            }
+            if ((encAccess != null && encAccess != rawAccess) ||
+                (encRefresh != null && encRefresh != rawRefresh)
+            ) {
                 store.edit { mutable ->
-                    if (mutable[Keys.OAUTH_ACCESS_TOKEN] == rawAccess) {
+                    if (encAccess != null && mutable[Keys.OAUTH_ACCESS_TOKEN] == rawAccess) {
                         mutable[Keys.OAUTH_ACCESS_TOKEN] = encAccess
                     }
-                    if (mutable[Keys.OAUTH_REFRESH_TOKEN] == rawRefresh) {
+                    if (encRefresh != null && mutable[Keys.OAUTH_REFRESH_TOKEN] == rawRefresh) {
                         mutable[Keys.OAUTH_REFRESH_TOKEN] = encRefresh
                     }
                 }
@@ -629,19 +702,25 @@ class UserPreferencesDataStore @Inject constructor(
         val user = prefs[Keys.IRC_USERNAME] ?: return null
         val rawPass = prefs[Keys.IRC_PASSWORD] ?: return null
         if (rawPass.isBlank()) return null
-        val pass = CredentialCipher.decrypt(rawPass)
-        if (pass == null) {
-            store.edit { mutable ->
-                mutable.remove(Keys.IRC_PASSWORD)
-                if (mutable[Keys.AUTH_MODE] == AuthMode.IRC.name) {
-                    mutable[Keys.AUTH_MODE] = AuthMode.NONE.name
+        val pass = when (val decryptResult = CredentialCipher.decryptDetailed(rawPass)) {
+            is CredentialCipher.DecryptResult.Success -> decryptResult.plaintext
+            is CredentialCipher.DecryptResult.PermanentFailure -> {
+                store.edit { mutable ->
+                    mutable.remove(Keys.IRC_PASSWORD)
+                    if (mutable[Keys.AUTH_MODE] == AuthMode.IRC.name) {
+                        mutable[Keys.AUTH_MODE] = AuthMode.NONE.name
+                    }
                 }
+                return null
             }
-            return null
+            is CredentialCipher.DecryptResult.TransientFailure -> {
+                // Transient KeyStore error: do not wipe stored IRC password or log user out.
+                return null
+            }
         }
         if (pass.isNotEmpty() && !CredentialCipher.isEncrypted(rawPass)) {
-            val encPass = CredentialCipher.encrypt(pass)
-            if (encPass != rawPass) {
+            val encPass = runCatching { CredentialCipher.encrypt(pass) }.getOrNull()
+            if (encPass != null && encPass != rawPass) {
                 store.edit { mutable ->
                     if (mutable[Keys.IRC_PASSWORD] == rawPass) {
                         mutable[Keys.IRC_PASSWORD] = encPass

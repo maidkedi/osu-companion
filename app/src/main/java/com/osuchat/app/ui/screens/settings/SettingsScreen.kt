@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SupportAgent
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Upload
@@ -166,8 +168,11 @@ fun SettingsScreen(
     LaunchedEffect(state.actionMessage) {
         val msg = state.actionMessage
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
-            viewModel.clearActionMessage()
+            try {
+                snackbarHostState.showSnackbar(msg)
+            } finally {
+                viewModel.clearActionMessage()
+            }
         }
     }
 
@@ -236,6 +241,7 @@ fun SettingsScreen(
                 .consumeWindowInsets(padding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
+                .animateContentSize(OsuMotion.sizeSpec())
                 .padding(OsuSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(OsuSpacing.lg)
         ) {
@@ -246,6 +252,29 @@ fun SettingsScreen(
                     icon = Icons.Rounded.ErrorOutline,
                     onDismiss = viewModel::clearActionError
                 )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(OsuRadius.xl),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = OsuSpacing.lg, vertical = OsuSpacing.md),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OsuSpacing.md)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SupportAgent,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Contact @maidkedi from Discord if you find any bugs, need support or have recommendations for the app!",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             // 1. Account & connection (account identity, background sync, battery optimization, auto-join channels)
@@ -274,7 +303,7 @@ fun SettingsScreen(
                                 Text(
                                     text = when (settings.authMode) {
                                         AuthMode.OAUTH_V2 -> "osu! OAuth v2 + Bancho IRC (irc.ppy.sh:6667 TCP)"
-                                        AuthMode.IRC -> "Bancho IRC (irc.ppy.sh:6667 · unencrypted TCP)"
+                                        AuthMode.IRC -> "Bancho IRC (irc.ppy.sh:6667)"
                                         AuthMode.NONE -> "Disconnected"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
@@ -352,13 +381,11 @@ fun SettingsScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.xs)) {
                             SwitchRow(
                                 title = "Keep connection alive",
-                                subtitle = "Foreground service keeps Bancho connected",
                                 checked = settings.keepAliveService,
                                 onCheckedChange = { viewModel.setKeepAliveService(context, it) }
                             )
                             SwitchRow(
                                 title = "Auto-connect on boot",
-                                subtitle = "Reconnect after device restart",
                                 checked = settings.autoConnectOnBoot,
                                 onCheckedChange = viewModel::setAutoConnectOnBoot
                             )
@@ -377,7 +404,6 @@ fun SettingsScreen(
                     ) {
                         SwitchRow(
                             title = "Auto-join on connect",
-                            subtitle = "Join these #channels when Bancho connects",
                             checked = settings.autoJoinEnabled,
                             onCheckedChange = viewModel::setAutoJoinEnabled
                         )
@@ -562,7 +588,6 @@ fun SettingsScreen(
 
                         SwitchRow(
                             title = "AMOLED pure black",
-                            subtitle = "Pure #000000 canvas with hairline-separated surfaces",
                             checked = settings.themeMode == ThemeMode.AMOLED,
                             onCheckedChange = { enabled ->
                                 viewModel.setThemeMode(if (enabled) ThemeMode.AMOLED else ThemeMode.DARK)
@@ -576,17 +601,15 @@ fun SettingsScreen(
                         modifier = Modifier.padding(OsuSpacing.lg),
                         verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.xxs)) {
-                            Text(
-                                text = "Global chat wallpaper",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Preset, seasonal art, photo framing, dim, and blur",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = surfaces.textSecondary
-                            )
+                        Text(
+                            text = "Global chat wallpaper",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LaunchedEffect(Unit) {
+                            if (state.seasonalBackgrounds.isEmpty() && !state.isSeasonalLoading) {
+                                viewModel.loadSeasonalBackgrounds()
+                            }
                         }
                         WallpaperCustomizerPanel(
                             config = settings.globalWallpaper,
@@ -701,7 +724,6 @@ fun SettingsScreen(
                     ) {
                         SwitchRow(
                             title = "Notify on direct messages",
-                            subtitle = "Direct message alerts with inline reply",
                             checked = settings.notifyDirectMessages,
                             onCheckedChange = {
                                 viewModel.setNotificationPrefs(it, settings.notifyKeywordMentions)
@@ -709,7 +731,6 @@ fun SettingsScreen(
                         )
                         SwitchRow(
                             title = "Notify on keyword mentions",
-                            subtitle = "Alert when username or keywords match in channels",
                             checked = settings.notifyKeywordMentions,
                             onCheckedChange = {
                                 viewModel.setNotificationPrefs(settings.notifyDirectMessages, it)
@@ -717,7 +738,6 @@ fun SettingsScreen(
                         )
                         SwitchRow(
                             title = "Tracked player alerts",
-                            subtitle = "Custom PP or rank targets and new Top-N plays",
                             checked = settings.trackedAlertsEnabled,
                             onCheckedChange = viewModel::setTrackedAlertsEnabled
                         )
@@ -743,7 +763,8 @@ fun SettingsScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = OsuSpacing.xs),
+                                    .padding(top = OsuSpacing.xs)
+                                    .animateContentSize(OsuMotion.sizeSpec()),
                                 verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
                             ) {
                                 OutlinedTextField(
@@ -838,7 +859,7 @@ fun SettingsScreen(
                                                     Text(
                                                         text = "${intervalMins}m",
                                                         style = MaterialTheme.typography.labelLarge.tnum(),
-                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                        fontWeight = FontWeight.Medium,
                                                         color = fg,
                                                         maxLines = 1,
                                                         softWrap = false
@@ -941,18 +962,11 @@ fun SettingsScreen(
                         modifier = Modifier.padding(OsuSpacing.lg),
                         verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.xxs)) {
-                            Text(
-                                text = "Ignored users",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = surfaces.textSecondary
-                            )
-                            Text(
-                                text = "Suppress notifications and hide or collapse in public channels",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = surfaces.textMuted
-                            )
-                        }
+                        Text(
+                            text = "Ignored users",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = surfaces.textSecondary
+                        )
                         val ignoreModes = remember { listOf("HIDE" to "Hide", "COLLAPSE" to "Collapse") }
                         OsuSegmentedBar(
                             items = ignoreModes,
@@ -1042,7 +1056,7 @@ fun SettingsScreen(
                         )
                         if (state.aliases.isEmpty()) {
                             Text(
-                                text = "No local aliases set — assign from any player profile",
+                                text = "No local aliases set",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = surfaces.textMuted
                             )
@@ -1142,9 +1156,9 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Exports mappools, Play Later maps, aliases, bookmarks, tracked friends, history, and preferences. Login tokens and IRC passwords are never included",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = surfaces.textSecondary
+                                text = "Login tokens and IRC passwords are never included",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = surfaces.textMuted
                             )
                         }
                         Row(
@@ -1428,7 +1442,7 @@ private fun BatteryOptimizationSection() {
                     text = if (isIgnoring) {
                         "Background Bancho sync stays active when locked"
                     } else {
-                        "Allow unrestricted battery so Android does not pause Bancho sync"
+                        "Android may pause Bancho sync"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = LocalOsuSurfaces.current.textSecondary
@@ -1463,29 +1477,23 @@ private fun BatteryOptimizationSection() {
 @Composable
 private fun SwitchRow(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = OsuSpacing.xs),
+            .padding(vertical = OsuSpacing.sm),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = OsuSpacing.md)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = LocalOsuSurfaces.current.textSecondary
-            )
-        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f).padding(end = OsuSpacing.md)
+        )
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

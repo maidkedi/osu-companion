@@ -11,6 +11,7 @@ import androidx.work.WorkerParameters
 import com.osuchat.app.data.local.TrackedFriendDao
 import com.osuchat.app.data.model.TrackedPlayerAlertConfig
 import com.osuchat.app.data.network.NetworkConnectivityMonitor
+import com.osuchat.app.data.network.OsuApiPoller
 import com.osuchat.app.data.preferences.UserPreferencesDataStore
 import com.osuchat.app.domain.model.AuthMode
 import com.osuchat.app.domain.repository.ChatRepository
@@ -35,6 +36,7 @@ class TrackedPlayerAlertWorker(
         fun prefs(): UserPreferencesDataStore
         fun trackedFriendDao(): TrackedFriendDao
         fun networkMonitor(): NetworkConnectivityMonitor
+        fun apiPoller(): OsuApiPoller
         fun chatRepository(): ChatRepository
     }
 
@@ -54,6 +56,11 @@ class TrackedPlayerAlertWorker(
             }
 
             if (!entryPoint.networkMonitor().isOnline.value) {
+                return@withContext Result.success()
+            }
+
+            // In-app foreground tracker loop already polls every 3 minutes; avoid duplicate work.
+            if (entryPoint.apiPoller().isForeground.value) {
                 return@withContext Result.success()
             }
 
@@ -91,6 +98,8 @@ class TrackedPlayerAlertWorker(
 
     companion object {
         const val WORK_NAME = "tracked_player_alerts_periodic"
+        private const val SCHEDULE_PREFS = "tracked_alerts_schedule"
+        private const val KEY_LAST_INTERVAL_MIN = "last_interval_min"
         private const val MAX_RETRY_ATTEMPTS = 2
 
         fun syncSchedule(
@@ -104,22 +113,33 @@ class TrackedPlayerAlertWorker(
                 cancelScheduledWork(appContext)
                 return
             }
-            val safeInterval = TrackedPlayerAlertConfig.clampIntervalMinutes(intervalMinutes).toLong()
+            val safeInterval = TrackedPlayerAlertConfig.clampIntervalMinutes(intervalMinutes)
             runCatching {
+                val prefs = appContext.getSharedPreferences(SCHEDULE_PREFS, Context.MODE_PRIVATE)
+                val previousInterval = prefs.getInt(KEY_LAST_INTERVAL_MIN, -1)
+                val policy = if (previousInterval == safeInterval) {
+                    ExistingPeriodicWorkPolicy.KEEP
+                } else {
+                    ExistingPeriodicWorkPolicy.UPDATE
+                }
                 val constraints = Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .setRequiresBatteryNotLow(true)
                     .build()
                 val request = PeriodicWorkRequestBuilder<TrackedPlayerAlertWorker>(
-                    safeInterval,
+                    safeInterval.toLong(),
                     TimeUnit.MINUTES
                 )
                     .setConstraints(constraints)
                     .build()
                 WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                     WORK_NAME,
-                    ExistingPeriodicWorkPolicy.UPDATE,
+                    policy,
                     request
                 )
+                if (previousInterval != safeInterval) {
+                    prefs.edit().putInt(KEY_LAST_INTERVAL_MIN, safeInterval).apply()
+                }
             }
         }
 
@@ -127,6 +147,10 @@ class TrackedPlayerAlertWorker(
             val appContext = context.applicationContext
             runCatching {
                 WorkManager.getInstance(appContext).cancelUniqueWork(WORK_NAME)
+                appContext.getSharedPreferences(SCHEDULE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_LAST_INTERVAL_MIN)
+                    .apply()
             }
         }
     }

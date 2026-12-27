@@ -156,6 +156,7 @@ class BanchoIrcClient @Inject constructor() {
     private val reconnectWakeup = Channel<Unit>(Channel.CONFLATED)
     private val connectionSeq = AtomicLong(0L)
     private val isExplicitlyDisconnected = AtomicBoolean(false)
+    private val lastNetworkChangeAtMs = AtomicLong(0L)
 
     @Volatile
     private var activeToken: Long = 0L
@@ -178,6 +179,7 @@ class BanchoIrcClient @Inject constructor() {
 
     private val pendingChannels = linkedSetOf("#osu", "#lobby", "#announce")
     private val joinedInCurrentSocket = linkedSetOf<String>()
+    private val joinPendingInCurrentSocket = linkedSetOf<String>()
 
     private val _status = MutableStateFlow(ConnectionStatus.OFFLINE)
     val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -327,6 +329,7 @@ class BanchoIrcClient @Inject constructor() {
                 .ifEmpty { DEFAULT_CHANNELS }
             pendingChannels.addAll(normalized)
             joinedInCurrentSocket.clear()
+            joinPendingInCurrentSocket.clear()
         }
 
         val myToken = synchronized(socketLock) {
@@ -365,7 +368,9 @@ class BanchoIrcClient @Inject constructor() {
             }
             if (attempt > 0) {
                 _status.value = ConnectionStatus.RECONNECTING
-                val backoffMs = (2000L shl (attempt - 1).coerceAtMost(5)).coerceAtMost(60_000L)
+                val baseBackoffMs = (2000L shl (attempt - 1).coerceAtMost(5)).coerceAtMost(60_000L)
+                val jitterFactor = 0.75 + (kotlin.random.Random.nextDouble() * 0.5)
+                val backoffMs = (baseBackoffMs * jitterFactor).toLong().coerceAtLeast(1_000L)
                 withTimeoutOrNull(backoffMs) { reconnectWakeup.receive() }
                 if (manualDisconnect || isExplicitlyDisconnected.get() || !isActive || activeToken != myToken) break
                 if (resetBackoff) {
@@ -437,16 +442,33 @@ class BanchoIrcClient @Inject constructor() {
                             }
                             val channelsToJoin = synchronized(pendingChannels) {
                                 joinedInCurrentSocket.clear()
-                                pendingChannels.toList()
+                                joinPendingInCurrentSocket.clear()
+                                val list = pendingChannels.filter { it.startsWith("#") }
+                                joinPendingInCurrentSocket.addAll(list)
+                                list
                             }
                             initialJoinJob?.cancel()
                             initialJoinJob = launch {
-                                for (ch in channelsToJoin) {
-                                    if (!isActive || manualDisconnect || isExplicitlyDisconnected.get() || activeToken != myToken) {
-                                        break
+                                try {
+                                    for (ch in channelsToJoin) {
+                                        if (!isActive || manualDisconnect || isExplicitlyDisconnected.get() || activeToken != myToken) {
+                                            break
+                                        }
+                                        val sent = sendRawLine("JOIN $ch", rateLimited = true)
+                                        synchronized(pendingChannels) {
+                                            joinPendingInCurrentSocket.remove(ch)
+                                            if (sent && activeToken == myToken) {
+                                                joinedInCurrentSocket.add(ch)
+                                            }
+                                        }
                                     }
-                                    if (ch.startsWith("#") && sendRawLine("JOIN $ch", rateLimited = true)) {
-                                        synchronized(pendingChannels) { joinedInCurrentSocket.add(ch) }
+                                } finally {
+                                    synchronized(pendingChannels) {
+                                        for (ch in channelsToJoin) {
+                                            if (ch !in joinedInCurrentSocket) {
+                                                joinPendingInCurrentSocket.remove(ch)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -534,6 +556,10 @@ class BanchoIrcClient @Inject constructor() {
     fun onNetworkChanged() {
         val jobActive = synchronized(socketLock) { connectionJob?.isActive == true }
         if (isExplicitlyDisconnected.get() || manualDisconnect || !jobActive) return
+        val now = System.currentTimeMillis()
+        val prev = lastNetworkChangeAtMs.get()
+        if (now - prev < NETWORK_CHANGE_DEBOUNCE_MS) return
+        if (!lastNetworkChangeAtMs.compareAndSet(prev, now)) return
         resetBackoff = true
         _status.value = ConnectionStatus.RECONNECTING
         scope.launch {
@@ -550,7 +576,10 @@ class BanchoIrcClient @Inject constructor() {
                 throw CancellationException("Connection cancelled before socket open")
             }
             socket = plainSocket
+        }
+        synchronized(pendingChannels) {
             joinedInCurrentSocket.clear()
+            joinPendingInCurrentSocket.clear()
         }
 
         try {
@@ -584,17 +613,31 @@ class BanchoIrcClient @Inject constructor() {
         }
     }
 
+    fun isChannelJoinedOrPending(channelName: String): Boolean {
+        val normalized = normalizeChannelName(channelName) ?: return false
+        return synchronized(pendingChannels) {
+            normalized in joinedInCurrentSocket || normalized in joinPendingInCurrentSocket
+        }
+    }
+
     suspend fun joinChannel(channelName: String) {
         val normalized = normalizeChannelName(channelName) ?: return
         val shouldSend = synchronized(pendingChannels) {
             pendingChannels.add(normalized)
-            normalized !in joinedInCurrentSocket
+            normalized !in joinedInCurrentSocket && joinPendingInCurrentSocket.add(normalized)
         }
-        if (shouldSend && sendRawLine("JOIN $normalized", rateLimited = true)) {
-            synchronized(pendingChannels) {
-                if (socket != null) {
-                    joinedInCurrentSocket.add(normalized)
-                }
+        if (!shouldSend) return
+        val sent = try {
+            sendRawLine("JOIN $normalized", rateLimited = true)
+        } catch (ce: CancellationException) {
+            synchronized(pendingChannels) { joinPendingInCurrentSocket.remove(normalized) }
+            throw ce
+        }
+        val hasSocket = synchronized(socketLock) { socket != null }
+        synchronized(pendingChannels) {
+            joinPendingInCurrentSocket.remove(normalized)
+            if (sent && hasSocket) {
+                joinedInCurrentSocket.add(normalized)
             }
         }
     }
@@ -604,24 +647,24 @@ class BanchoIrcClient @Inject constructor() {
         synchronized(pendingChannels) {
             pendingChannels.remove(normalized)
             joinedInCurrentSocket.remove(normalized)
+            joinPendingInCurrentSocket.remove(normalized)
         }
         sendRawLine("PART $normalized", rateLimited = true)
     }
 
     suspend fun sendPrivMsg(target: String, text: String, isAction: Boolean = false): Boolean {
         val ircTarget = sanitizePrivMsgTarget(target) ?: return false
-        val lines = text.replace("\r", "").replace('\u0000', ' ').split('\n').filter { it.isNotBlank() }
-        if (lines.isEmpty()) return false
-        var anySent = false
-        for (line in lines) {
-            val payload = if (isAction) "\u0001ACTION $line\u0001" else line
-            if (sendRawLine("PRIVMSG $ircTarget :$payload", rateLimited = true)) {
-                anySent = true
-            } else {
+        val chunks = chunkPrivMsgLines(text, maxUtf8Bytes = MAX_PRIVMSG_PAYLOAD_UTF8_BYTES, maxLines = MAX_PRIVMSG_LINES)
+        if (chunks.isEmpty()) return false
+        var allSent = true
+        for (chunk in chunks) {
+            val payload = if (isAction) "\u0001ACTION $chunk\u0001" else chunk
+            if (!sendRawLine("PRIVMSG $ircTarget :$payload", rateLimited = true)) {
+                allSent = false
                 break
             }
         }
-        return anySent
+        return allSent
     }
 
     private suspend fun sendRawLine(line: String, rateLimited: Boolean = false): Boolean {
@@ -648,6 +691,7 @@ class BanchoIrcClient @Inject constructor() {
     fun disconnectExplicitly() {
         isExplicitlyDisconnected.set(true)
         manualDisconnect = true
+        currentPassword = ""
         _isAuthError.value = false
         _authErrorMessage.value = null
         val oldJob: Job?
@@ -661,7 +705,10 @@ class BanchoIrcClient @Inject constructor() {
             oldWriter = writer
             socket = null
             writer = null
+        }
+        synchronized(pendingChannels) {
             joinedInCurrentSocket.clear()
+            joinPendingInCurrentSocket.clear()
         }
         oldJob?.cancel()
         while (reconnectWakeup.tryReceive().isSuccess) {
@@ -698,7 +745,10 @@ class BanchoIrcClient @Inject constructor() {
             oldWriter = writer
             socket = null
             writer = null
+        }
+        synchronized(pendingChannels) {
             joinedInCurrentSocket.clear()
+            joinPendingInCurrentSocket.clear()
         }
         oldJob?.cancel()
         scope.launch {
@@ -717,7 +767,10 @@ class BanchoIrcClient @Inject constructor() {
             oldWriter = writer
             socket = null
             writer = null
+        }
+        synchronized(pendingChannels) {
             joinedInCurrentSocket.clear()
+            joinPendingInCurrentSocket.clear()
         }
         runCatching { oldSocket?.close() }
         runCatching { oldWriter?.close() }
@@ -729,11 +782,19 @@ class BanchoIrcClient @Inject constructor() {
         localReader: BufferedReader?,
         expectedToken: Long
     ) {
-        synchronized(socketLock) {
+        val clearedCurrent = synchronized(socketLock) {
             if (expectedToken == activeToken) {
                 if (socket === localSocket) socket = null
                 if (writer === localWriter) writer = null
+                true
+            } else {
+                false
+            }
+        }
+        if (clearedCurrent) {
+            synchronized(pendingChannels) {
                 joinedInCurrentSocket.clear()
+                joinPendingInCurrentSocket.clear()
             }
         }
         runCatching { localSocket?.close() }
@@ -756,6 +817,59 @@ class BanchoIrcClient @Inject constructor() {
         private const val PONG_TIMEOUT_MS = 15_000
         private const val VERIFY_TIMEOUT_MS = 20_000L
         private const val QUIT_FLUSH_TIMEOUT_MS = 1_000L
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 500L
+        internal const val MAX_PRIVMSG_PAYLOAD_UTF8_BYTES = 400
+        internal const val MAX_PRIVMSG_LINES = 10
+
+        internal fun chunkPrivMsgLines(
+            text: String,
+            maxUtf8Bytes: Int = MAX_PRIVMSG_PAYLOAD_UTF8_BYTES,
+            maxLines: Int = MAX_PRIVMSG_LINES
+        ): List<String> {
+            val safeMaxBytes = maxUtf8Bytes.coerceAtLeast(16)
+            val safeMaxLines = maxLines.coerceAtLeast(1)
+            val rawLines = text
+                .replace("\r", "")
+                .replace('\u0000', ' ')
+                .replace("\u0001", "")
+                .split('\n')
+                .filter { it.isNotBlank() }
+            if (rawLines.isEmpty()) return emptyList()
+
+            val result = ArrayList<String>(rawLines.size.coerceAtMost(safeMaxLines))
+            for (line in rawLines) {
+                if (result.size >= safeMaxLines) break
+                val lineBytes = line.toByteArray(Charsets.UTF_8)
+                if (lineBytes.size <= safeMaxBytes) {
+                    result.add(line)
+                    continue
+                }
+                var idx = 0
+                while (idx < line.length && result.size < safeMaxLines) {
+                    var end = idx
+                    var byteCount = 0
+                    while (end < line.length) {
+                        val cp = line.codePointAt(end)
+                        val charCount = Character.charCount(cp)
+                        val cpBytes = when {
+                            cp <= 0x7F -> 1
+                            cp <= 0x7FF -> 2
+                            cp <= 0xFFFF -> 3
+                            else -> 4
+                        }
+                        if (byteCount + cpBytes > safeMaxBytes && end > idx) break
+                        byteCount += cpBytes
+                        end += charCount
+                    }
+                    val chunk = line.substring(idx, end)
+                    if (chunk.isNotBlank()) {
+                        result.add(chunk)
+                    }
+                    idx = end
+                }
+            }
+            return result
+        }
 
         internal fun sanitizeRawIrcLine(raw: String): String =
             raw.replace("\r", "").replace("\n", "").replace("\u0000", "")

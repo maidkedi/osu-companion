@@ -80,6 +80,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -291,7 +292,6 @@ data class HomeUiState(
     val recommendedBeatmaps: List<RecommendedBeatmapItem> = emptyList(),
     val isRecommendationsLoading: Boolean = false,
     val recommendationsError: String? = null,
-    val audioState: AudioPlaybackState = AudioPlaybackState(),
     val rankingMode: String = "osu",
     val rankingCountry: String = "",
     val playerSearchQuery: String = "",
@@ -322,7 +322,6 @@ data class HomeUiState(
     val playLaterSortDescending: Boolean = true,
     val savedBeatmapIds: Set<Long> = emptySet(),
     val isSendingQueueToInGame: Boolean = false,
-    val oszDownloadStates: Map<Long, OszDownloadState> = emptyMap(),
     val rankPpMode: String = "osu",
     val isConvertingRankPp: Boolean = false,
     val rankPpResult: RankPpConversionResult? = null,
@@ -378,8 +377,12 @@ class HomeViewModel @Inject constructor(
     private var friendsRankingRequestSeq = 0L
     private var globalSearchJob: Job? = null
     private var matchSetupWizardJob: Job? = null
+    private var matchHistoryJob: Job? = null
     private var lastSelfProfileNavNs = 0L
     private var cachedSelfDefaultMode: String? = null
+
+    val audioState: StateFlow<AudioPlaybackState> = beatmapAudioPlayer.state
+    val oszDownloadStates: StateFlow<Map<Long, OszDownloadState>> = beatmapDownloadRepository.downloadStates
 
     private data class MpObservedTuple(
         val lobby: MpLobbyState?,
@@ -387,22 +390,60 @@ class HomeViewModel @Inject constructor(
         val seriesState: MatchSeriesState
     )
 
+    private data class PlayLaterDerived(
+        val savedBeatmaps: List<SavedBeatmapItem>,
+        val filteredSavedBeatmaps: List<SavedBeatmapItem>,
+        val availableTags: List<String>,
+        val activeTag: String?,
+        val savedIds: Set<Long>
+    )
+
+    private data class ChannelsDerived(
+        val allChannels: List<ChatChannel>,
+        val filteredChannels: List<ChatChannel>,
+        val mpChannels: List<ChatChannel>,
+        val numericUnreadTotal: Int,
+        val hasDotOnlyUnread: Boolean,
+        val mutedSet: Set<String>,
+        val dotOnlySet: Set<String>
+    )
+
+    private data class FriendsFilterKey(
+        val filterTab: FriendsFilterTab,
+        val query: String,
+        val rankingMode: String,
+        val rankingSort: FriendsRankingSort,
+        val selfRankingProfile: PlayerProfile?,
+        val modeProfiles: Map<String, PlayerProfile>
+    )
+
+    private data class FriendsDerived(
+        val allFriendsCount: Int,
+        val mutualFriendsCount: Int,
+        val trackedFriendsCount: Int,
+        val filteredFriends: List<FriendContact>,
+        val onlineFriends: List<FriendContact>,
+        val friendsLeaderboard: List<FriendLeaderboardEntry>
+    )
+
     private val mpLobbyAndMessagesFlow: Flow<MpObservedTuple> = combine(
         mpLocal.map { it.selectedMpChannelId }.distinctUntilChanged(),
         chatRepository.channels
     ) { selectedId, allChannels ->
         val mpChannels = allChannels.filter { it.id.startsWith("#mp_", ignoreCase = true) }
-        mpChannels.firstOrNull { it.id.equals(selectedId, ignoreCase = true) }
+        val target = mpChannels.firstOrNull { it.id.equals(selectedId, ignoreCase = true) }
             ?: mpChannels.firstOrNull()
-    }.distinctUntilChanged().flatMapLatest { channel ->
-        if (channel == null) {
+        target?.let { it.id to it.name }
+    }.distinctUntilChanged().flatMapLatest { target ->
+        if (target == null) {
             flowOf(MpObservedTuple(null, emptyList(), MatchSeriesState()))
         } else {
+            val (channelId, channelName) = target
             combine(
-                chatRepository.observeMessages(channel.id),
-                chatRepository.observeMatchSeriesState(channel.id)
+                chatRepository.observeMessages(channelId),
+                chatRepository.observeMatchSeriesState(channelId)
             ) { msgs, series ->
-                val lobby = MpLobbyParser.parseLobbyState(channel.id, channel.name, msgs)
+                val lobby = MpLobbyParser.parseLobbyState(channelId, channelName, msgs)
                 val displaySeries = if (!series.isCustomTeamNames) {
                     val extracted = MpLobbyParser.extractTournamentTeams(lobby.roomName)
                     if (extracted != null) {
@@ -416,101 +457,55 @@ class HomeViewModel @Inject constructor(
                 MpObservedTuple(lobby, msgs, displaySeries)
             }
         }
-    }
+    }.shareIn(viewModelScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
-    private val selfProfileHistoryFlow: Flow<List<ProfileHistoryPoint>> = exploreLocal
-        .map { it.selfProfileMode }
-        .distinctUntilChanged()
-        .flatMapLatest { mode ->
-            chatRepository.observeProfileHistory(mode, limitDays = 90)
-        }
-
-    val uiState: StateFlow<HomeUiState> = combine(
-        chatRepository.channels,
-        chatRepository.friends,
-        chatRepository.connectionStatus,
-        chatRepository.connectionError,
-        chatRepository.settings,
-        navLocal,
-        mpLocal,
-        mpLobbyAndMessagesFlow,
-        exploreLocal,
-        beatmapAudioPlayer.state,
+    private val playLaterDerivedFlow: Flow<PlayLaterDerived> = combine(
         chatRepository.savedBeatmaps,
-        chatRepository.mappools,
-        chatRepository.refereeMacros,
-        beatmapDownloadRepository.downloadStates,
-        chatRepository.bookmarkedMessages,
-        chatRepository.friendScoreEvents,
-        selfProfileHistoryFlow,
-        chatRepository.mutedChannels,
-        chatRepository.dotOnlyChannels,
-        chatRepository.matchSetupTemplates,
-        chatRepository.trackedAlertConfigs
-    ) { values ->
-        @Suppress("UNCHECKED_CAST")
-        val allChannels = values[0] as List<ChatChannel>
-        @Suppress("UNCHECKED_CAST")
-        val allFriends = values[1] as List<FriendContact>
-        val status = values[2] as ConnectionStatus
-        val connError = values[3] as String?
-        val settings = values[4] as AppSettings
-        val nav = values[5] as NavLocalState
-        val mp = values[6] as MpLocalState
-        val mpTuple = values[7] as MpObservedTuple
-        val exp = values[8] as ExploreLocalState
-        val audio = values[9] as AudioPlaybackState
-        @Suppress("UNCHECKED_CAST")
-        val savedBeatmaps = values[10] as List<SavedBeatmapItem>
-        @Suppress("UNCHECKED_CAST")
-        val mappools = values[11] as List<Mappool>
-        @Suppress("UNCHECKED_CAST")
-        val refereeMacros = values[12] as List<RefereeMacro>
-        @Suppress("UNCHECKED_CAST")
-        val oszDownloadStates = values[13] as Map<Long, OszDownloadState>
-        @Suppress("UNCHECKED_CAST")
-        val bookmarkedMessages = values[14] as List<BookmarkedMessageItem>
-        @Suppress("UNCHECKED_CAST")
-        val allScoreEvents = values[15] as List<FriendScoreEventItem>
-        @Suppress("UNCHECKED_CAST")
-        val selfProfileHistory = values[16] as List<ProfileHistoryPoint>
-        @Suppress("UNCHECKED_CAST")
-        val mutedSet = values[17] as Set<String>
-        @Suppress("UNCHECKED_CAST")
-        val dotOnlySet = values[18] as Set<String>
-        @Suppress("UNCHECKED_CAST")
-        val matchSetupTemplates = values[19] as List<MatchSetupTemplate>
-        @Suppress("UNCHECKED_CAST")
-        val trackedAlertConfigs = values[20] as Map<String, TrackedPlayerAlertConfig>
-
+        exploreLocal
+            .map { Triple(it.playLaterSelectedTag, it.playLaterSortOption, it.playLaterSortDescending) }
+            .distinctUntilChanged()
+    ) { savedBeatmaps, (selectedTag, sortOption, sortDescending) ->
         val availablePlayLaterTags = savedBeatmaps
             .flatMap { it.tags }
             .distinctBy { it.lowercase(Locale.US) }
             .sortedWith(String.CASE_INSENSITIVE_ORDER)
-        val activePlayLaterTag = exp.playLaterSelectedTag?.takeIf { selected ->
+        val activePlayLaterTag = selectedTag?.takeIf { selected ->
             availablePlayLaterTags.any { it.equals(selected, ignoreCase = true) }
         }
         val filteredSaved = savedBeatmaps.filter { item ->
             activePlayLaterTag == null || item.tags.any { it.equals(activePlayLaterTag, ignoreCase = true) }
         }
-        val sortedSavedBeatmaps = when (exp.playLaterSortOption) {
+        val sortedSavedBeatmaps = when (sortOption) {
             PlayLaterSortOption.SAVED_DATE ->
-                if (exp.playLaterSortDescending) filteredSaved.sortedByDescending { it.savedAt }
+                if (sortDescending) filteredSaved.sortedByDescending { it.savedAt }
                 else filteredSaved.sortedBy { it.savedAt }
             PlayLaterSortOption.STAR_RATING ->
-                if (exp.playLaterSortDescending) filteredSaved.sortedByDescending { it.starRating }
+                if (sortDescending) filteredSaved.sortedByDescending { it.starRating }
                 else filteredSaved.sortedBy { it.starRating }
             PlayLaterSortOption.BPM ->
-                if (exp.playLaterSortDescending) filteredSaved.sortedByDescending { it.bpm }
+                if (sortDescending) filteredSaved.sortedByDescending { it.bpm }
                 else filteredSaved.sortedBy { it.bpm }
             PlayLaterSortOption.DURATION ->
-                if (exp.playLaterSortDescending) filteredSaved.sortedByDescending { it.totalLengthSeconds }
+                if (sortDescending) filteredSaved.sortedByDescending { it.totalLengthSeconds }
                 else filteredSaved.sortedBy { it.totalLengthSeconds }
         }
+        PlayLaterDerived(
+            savedBeatmaps = savedBeatmaps,
+            filteredSavedBeatmaps = sortedSavedBeatmaps,
+            availableTags = availablePlayLaterTags,
+            activeTag = activePlayLaterTag,
+            savedIds = savedBeatmaps.map { it.beatmapId }.toSet()
+        )
+    }.distinctUntilChanged()
 
-        val chatQuery = nav.chatSearchQuery.trim()
+    private val channelsDerivedFlow: Flow<ChannelsDerived> = combine(
+        chatRepository.channels,
+        navLocal.map { it.filterTab to it.chatSearchQuery.trim() }.distinctUntilChanged(),
+        chatRepository.mutedChannels,
+        chatRepository.dotOnlyChannels
+    ) { allChannels, (filterTab, chatQuery), mutedSet, dotOnlySet ->
         val filteredChannels = allChannels.filter { ch ->
-            val tabMatches = when (nav.filterTab) {
+            val tabMatches = when (filterTab) {
                 ChatFilterTab.ALL -> true
                 ChatFilterTab.DIRECT -> ch.type == ChannelType.DIRECT
                 ChatFilterTab.PUBLIC -> ch.type == ChannelType.PUBLIC
@@ -522,42 +517,6 @@ class HomeViewModel @Inject constructor(
                 ch.lastMessageText?.contains(chatQuery, ignoreCase = true) == true
             tabMatches && queryMatches
         }
-
-        val friendQuery = nav.friendSearchQuery.trim()
-        val uniqueFriends = allFriends.distinctBy { it.username.lowercase() }
-        val filteredFriends = uniqueFriends.filter { f ->
-            val tabMatches = when (nav.friendsFilterTab) {
-                FriendsFilterTab.ONLINE -> f.isOnline
-                FriendsFilterTab.MUTUAL -> f.isMutual
-                FriendsFilterTab.TRACKED_PP -> f.isTrackedForPp
-                FriendsFilterTab.ALL, FriendsFilterTab.RANKING, FriendsFilterTab.SCORE_FEED -> true
-            }
-            val queryMatches = friendQuery.isBlank() ||
-                f.username.contains(friendQuery, ignoreCase = true) ||
-                f.customAlias?.contains(friendQuery, ignoreCase = true) == true ||
-                f.statusText.contains(friendQuery, ignoreCase = true)
-            tabMatches && queryMatches
-        }
-        val friendsLeaderboard = computeFriendsLeaderboard(
-            uniqueFriends = uniqueFriends,
-            selfProfile = nav.selfRankingProfile?.takeIf { it.mode.equals(nav.friendsRankingMode, true) }
-                ?: exp.selfProfile?.takeIf { it.mode.equals(nav.friendsRankingMode, true) },
-            settings = settings,
-            mode = nav.friendsRankingMode,
-            sort = nav.friendsRankingSort,
-            modeProfiles = nav.friendsModeProfiles
-        )
-        val filteredScoreEvents = if (friendQuery.isBlank()) {
-            allScoreEvents
-        } else {
-            allScoreEvents.filter { ev ->
-                ev.username.contains(friendQuery, ignoreCase = true) ||
-                    ev.customAlias?.contains(friendQuery, ignoreCase = true) == true ||
-                    ev.beatmapTitle.contains(friendQuery, ignoreCase = true) ||
-                    ev.beatmapVersion.contains(friendQuery, ignoreCase = true)
-            }
-        }
-
         val mpChannels = allChannels.filter { it.id.startsWith("#mp_", ignoreCase = true) }
 
         fun isChannelSuppressed(ch: ChatChannel): Boolean =
@@ -569,12 +528,133 @@ class HomeViewModel @Inject constructor(
             .filterNot(::isChannelSuppressed)
             .sumOf { it.unreadCount }
         val hasDotOnlyUnread = allChannels.any { isChannelSuppressed(it) && it.unreadCount > 0 }
+        ChannelsDerived(
+            allChannels = allChannels,
+            filteredChannels = filteredChannels,
+            mpChannels = mpChannels,
+            numericUnreadTotal = numericUnreadTotal,
+            hasDotOnlyUnread = hasDotOnlyUnread,
+            mutedSet = mutedSet,
+            dotOnlySet = dotOnlySet
+        )
+    }.distinctUntilChanged()
+
+    private val friendsDerivedFlow: Flow<FriendsDerived> = combine(
+        chatRepository.friends,
+        navLocal.map {
+            FriendsFilterKey(
+                filterTab = it.friendsFilterTab,
+                query = it.friendSearchQuery.trim(),
+                rankingMode = it.friendsRankingMode,
+                rankingSort = it.friendsRankingSort,
+                selfRankingProfile = it.selfRankingProfile,
+                modeProfiles = it.friendsModeProfiles
+            )
+        }.distinctUntilChanged(),
+        exploreLocal.map { it.selfProfile }.distinctUntilChanged(),
+        chatRepository.settings
+    ) { allFriends, key, expSelfProfile, settings ->
+        val uniqueFriends = allFriends.distinctBy { it.username.lowercase() }
+        val filteredFriends = uniqueFriends.filter { f ->
+            val tabMatches = when (key.filterTab) {
+                FriendsFilterTab.ONLINE -> f.isOnline
+                FriendsFilterTab.MUTUAL -> f.isMutual
+                FriendsFilterTab.TRACKED_PP -> f.isTrackedForPp
+                FriendsFilterTab.ALL, FriendsFilterTab.RANKING, FriendsFilterTab.SCORE_FEED -> true
+            }
+            val queryMatches = key.query.isBlank() ||
+                f.username.contains(key.query, ignoreCase = true) ||
+                f.customAlias?.contains(key.query, ignoreCase = true) == true ||
+                f.statusText.contains(key.query, ignoreCase = true)
+            tabMatches && queryMatches
+        }
+        val friendsLeaderboard = computeFriendsLeaderboard(
+            uniqueFriends = uniqueFriends,
+            selfProfile = key.selfRankingProfile?.takeIf { it.mode.equals(key.rankingMode, true) }
+                ?: expSelfProfile?.takeIf { it.mode.equals(key.rankingMode, true) },
+            settings = settings,
+            mode = key.rankingMode,
+            sort = key.rankingSort,
+            modeProfiles = key.modeProfiles
+        )
+        FriendsDerived(
+            allFriendsCount = uniqueFriends.size,
+            mutualFriendsCount = uniqueFriends.count { it.isMutual },
+            trackedFriendsCount = uniqueFriends.count { it.isTrackedForPp },
+            filteredFriends = filteredFriends,
+            onlineFriends = uniqueFriends.filter { it.isOnline },
+            friendsLeaderboard = friendsLeaderboard
+        )
+    }.distinctUntilChanged()
+
+    private val selfProfileHistoryFlow: Flow<List<ProfileHistoryPoint>> = exploreLocal
+        .map { it.selfProfileMode }
+        .distinctUntilChanged()
+        .flatMapLatest { mode ->
+            chatRepository.observeProfileHistory(mode, limitDays = 90)
+        }
+
+    val uiState: StateFlow<HomeUiState> = combine(
+        channelsDerivedFlow,
+        friendsDerivedFlow,
+        chatRepository.connectionStatus,
+        chatRepository.connectionError,
+        chatRepository.settings,
+        navLocal,
+        mpLocal,
+        mpLobbyAndMessagesFlow,
+        exploreLocal,
+        playLaterDerivedFlow,
+        chatRepository.mappools,
+        chatRepository.refereeMacros,
+        chatRepository.bookmarkedMessages,
+        chatRepository.friendScoreEvents,
+        selfProfileHistoryFlow,
+        chatRepository.matchSetupTemplates,
+        chatRepository.trackedAlertConfigs
+    ) { values ->
+        val chDerived = values[0] as ChannelsDerived
+        val frDerived = values[1] as FriendsDerived
+        val status = values[2] as ConnectionStatus
+        val connError = values[3] as String?
+        val settings = values[4] as AppSettings
+        val nav = values[5] as NavLocalState
+        val mp = values[6] as MpLocalState
+        val mpTuple = values[7] as MpObservedTuple
+        val exp = values[8] as ExploreLocalState
+        val playLater = values[9] as PlayLaterDerived
+        @Suppress("UNCHECKED_CAST")
+        val mappools = values[10] as List<Mappool>
+        @Suppress("UNCHECKED_CAST")
+        val refereeMacros = values[11] as List<RefereeMacro>
+        @Suppress("UNCHECKED_CAST")
+        val bookmarkedMessages = values[12] as List<BookmarkedMessageItem>
+        @Suppress("UNCHECKED_CAST")
+        val allScoreEvents = values[13] as List<FriendScoreEventItem>
+        @Suppress("UNCHECKED_CAST")
+        val selfProfileHistory = values[14] as List<ProfileHistoryPoint>
+        @Suppress("UNCHECKED_CAST")
+        val matchSetupTemplates = values[15] as List<MatchSetupTemplate>
+        @Suppress("UNCHECKED_CAST")
+        val trackedAlertConfigs = values[16] as Map<String, TrackedPlayerAlertConfig>
+
+        val friendQuery = nav.friendSearchQuery.trim()
+        val filteredScoreEvents = if (friendQuery.isBlank()) {
+            allScoreEvents
+        } else {
+            allScoreEvents.filter { ev ->
+                ev.username.contains(friendQuery, ignoreCase = true) ||
+                    ev.customAlias?.contains(friendQuery, ignoreCase = true) == true ||
+                    ev.beatmapTitle.contains(friendQuery, ignoreCase = true) ||
+                    ev.beatmapVersion.contains(friendQuery, ignoreCase = true)
+            }
+        }
 
         HomeUiState(
             activeTab = nav.activeTab,
-            allChannels = allChannels,
-            channels = filteredChannels,
-            mpChannels = mpChannels,
+            allChannels = chDerived.allChannels,
+            channels = chDerived.filteredChannels,
+            mpChannels = chDerived.mpChannels,
             activeMpLobby = mpTuple.lobby,
             mappools = mappools,
             activeMpSeriesState = mpTuple.seriesState,
@@ -588,15 +668,15 @@ class HomeViewModel @Inject constructor(
             isMpHistoryLoading = mp.isHistoryLoading,
             activeMpMatchHistoryError = mp.matchHistoryError,
             isMpActionBusy = mp.isBusy,
-            allFriendsCount = uniqueFriends.size,
-            mutualFriendsCount = uniqueFriends.count { it.isMutual },
-            trackedFriendsCount = uniqueFriends.count { it.isTrackedForPp },
-            friends = filteredFriends,
-            onlineFriends = uniqueFriends.filter { it.isOnline },
+            allFriendsCount = frDerived.allFriendsCount,
+            mutualFriendsCount = frDerived.mutualFriendsCount,
+            trackedFriendsCount = frDerived.trackedFriendsCount,
+            friends = frDerived.filteredFriends,
+            onlineFriends = frDerived.onlineFriends,
             friendsRankingMode = nav.friendsRankingMode,
             friendsRankingSort = nav.friendsRankingSort,
             isFriendsRankingLoading = nav.isFriendsRankingLoading,
-            friendsLeaderboard = friendsLeaderboard,
+            friendsLeaderboard = frDerived.friendsLeaderboard,
             isFriendsLoading = nav.isFriendsLoading,
             friendsError = nav.friendsError,
             filterTab = nav.filterTab,
@@ -612,10 +692,10 @@ class HomeViewModel @Inject constructor(
             connectionError = connError?.let { sanitizeRawText(it, "Connection error.") },
             isRefreshingConnection = nav.isRefreshingConnection,
             settings = settings,
-            unreadTotal = numericUnreadTotal,
-            hasDotOnlyUnread = hasDotOnlyUnread,
-            mutedChannels = mutedSet,
-            dotOnlyChannels = dotOnlySet,
+            unreadTotal = chDerived.numericUnreadTotal,
+            hasDotOnlyUnread = chDerived.hasDotOnlyUnread,
+            mutedChannels = chDerived.mutedSet,
+            dotOnlyChannels = chDerived.dotOnlySet,
             selectedProfile = nav.selectedProfile,
             selectedProfileMode = nav.selectedProfileMode,
             selectedProfilePinnedScores = nav.selectedProfilePinnedScores,
@@ -642,7 +722,6 @@ class HomeViewModel @Inject constructor(
             recommendedBeatmaps = exp.recommendedBeatmaps,
             isRecommendationsLoading = exp.isRecommendationsLoading,
             recommendationsError = exp.recommendationsError,
-            audioState = audio,
             rankingMode = exp.rankingMode,
             rankingCountry = exp.rankingCountry,
             playerSearchQuery = exp.playerSearchQuery,
@@ -665,15 +744,14 @@ class HomeViewModel @Inject constructor(
             isSelfProfileOsuTrackLoading = exp.isSelfProfileOsuTrackLoading,
             selfDailySession = exp.selfDailySession,
             isLoadingDailySession = exp.isLoadingDailySession,
-            savedBeatmaps = savedBeatmaps,
-            filteredSavedBeatmaps = sortedSavedBeatmaps,
-            availablePlayLaterTags = availablePlayLaterTags,
-            playLaterSelectedTag = activePlayLaterTag,
+            savedBeatmaps = playLater.savedBeatmaps,
+            filteredSavedBeatmaps = playLater.filteredSavedBeatmaps,
+            availablePlayLaterTags = playLater.availableTags,
+            playLaterSelectedTag = playLater.activeTag,
             playLaterSortOption = exp.playLaterSortOption,
             playLaterSortDescending = exp.playLaterSortDescending,
-            savedBeatmapIds = savedBeatmaps.map { it.beatmapId }.toSet(),
+            savedBeatmapIds = playLater.savedIds,
             isSendingQueueToInGame = exp.isSendingQueueToInGame,
-            oszDownloadStates = oszDownloadStates,
             rankPpMode = exp.rankPpMode,
             isConvertingRankPp = exp.isConvertingRankPp,
             rankPpResult = exp.rankPpResult,
@@ -1212,37 +1290,47 @@ class HomeViewModel @Inject constructor(
     }
 
     fun createMultiplayerLobby(roomName: String) {
+        if (mpLocal.value.isBusy) return
         viewModelScope.launch {
             mpLocal.update { it.copy(isBusy = true) }
-            chatRepository.createMultiplayerLobby(roomName)
-                .onSuccess { chId ->
-                    if (chId.startsWith("#mp_", ignoreCase = true)) {
-                        mpLocal.update { it.copy(selectedMpChannelId = chId, matchHistory = null, matchHistoryError = null) }
-                    } else {
-                        navLocal.update {
-                            it.copy(actionMessage = "Sent !mp make to BanchoBot — lobby opens on reply.")
+            try {
+                chatRepository.createMultiplayerLobby(roomName)
+                    .onSuccess { chId ->
+                        if (chId.startsWith("#mp_", ignoreCase = true)) {
+                            mpLocal.update { it.copy(selectedMpChannelId = chId, matchHistory = null, matchHistoryError = null) }
+                        } else {
+                            navLocal.update {
+                                it.copy(actionMessage = "Sent !mp make to BanchoBot — lobby opens on reply.")
+                            }
                         }
                     }
-                }
-                .onFailure { err ->
-                    navLocal.update { it.copy(actionError = sanitizeErrorMessage(err, "Could not create lobby.")) }
-                }
-            mpLocal.update { it.copy(isBusy = false) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        navLocal.update { it.copy(actionError = sanitizeErrorMessage(err, "Could not create lobby.")) }
+                    }
+            } finally {
+                mpLocal.update { it.copy(isBusy = false) }
+            }
         }
     }
 
     fun joinMultiplayerLobby(matchIdOrUrl: String) {
+        if (mpLocal.value.isBusy) return
         viewModelScope.launch {
             mpLocal.update { it.copy(isBusy = true) }
-            chatRepository.joinMultiplayerLobby(matchIdOrUrl)
-                .onSuccess { ch ->
-                    mpLocal.update { it.copy(selectedMpChannelId = ch.id, matchHistory = null, matchHistoryError = null) }
-                    navLocal.update { it.copy(activeTab = CompanionTab.MULTIPLAYER) }
-                }
-                .onFailure { err ->
-                    navLocal.update { it.copy(actionError = sanitizeErrorMessage(err, "Invalid match ID or URL.")) }
-                }
-            mpLocal.update { it.copy(isBusy = false) }
+            try {
+                chatRepository.joinMultiplayerLobby(matchIdOrUrl)
+                    .onSuccess { ch ->
+                        mpLocal.update { it.copy(selectedMpChannelId = ch.id, matchHistory = null, matchHistoryError = null) }
+                        navLocal.update { it.copy(activeTab = CompanionTab.MULTIPLAYER) }
+                    }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        navLocal.update { it.copy(actionError = sanitizeErrorMessage(err, "Invalid match ID or URL.")) }
+                    }
+            } finally {
+                mpLocal.update { it.copy(isBusy = false) }
+            }
         }
     }
 
@@ -1260,18 +1348,32 @@ class HomeViewModel @Inject constructor(
     }
 
     fun refreshMatchHistory(matchId: Long) {
-        viewModelScope.launch {
+        matchHistoryJob?.cancel()
+        matchHistoryJob = viewModelScope.launch {
             mpLocal.update { it.copy(isHistoryLoading = true, matchHistoryError = null) }
             chatRepository.fetchMatchHistory(matchId)
                 .onSuccess { hist ->
-                    mpLocal.update { it.copy(matchHistory = hist, matchHistoryError = null) }
-                }
-                .onFailure { err ->
+                    val activeMatchId = uiState.value.activeMpLobby?.matchId
+                    if (activeMatchId != null && activeMatchId != matchId) return@onSuccess
                     mpLocal.update {
-                        it.copy(matchHistoryError = sanitizeErrorMessage(err, "Could not load match history."))
+                        it.copy(
+                            matchHistory = hist,
+                            matchHistoryError = null,
+                            isHistoryLoading = false
+                        )
                     }
                 }
-            mpLocal.update { it.copy(isHistoryLoading = false) }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val activeMatchId = uiState.value.activeMpLobby?.matchId
+                    if (activeMatchId != null && activeMatchId != matchId) return@onFailure
+                    mpLocal.update {
+                        it.copy(
+                            matchHistoryError = sanitizeErrorMessage(err, "Could not load match history."),
+                            isHistoryLoading = false
+                        )
+                    }
+                }
         }
     }
 

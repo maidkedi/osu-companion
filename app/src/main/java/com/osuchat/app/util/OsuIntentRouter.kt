@@ -24,6 +24,9 @@ sealed interface ExternalOsuTarget {
 
 object OsuIntentRouter {
 
+    private const val MAX_SHARED_TEXT_LENGTH = 4_096
+    private const val MAX_USER_TARGET_LENGTH = 64
+
     private val MP_URL_REGEX = Regex(
         """(?:^|(?<![A-Za-z0-9.-]))(?:https?://)?(?:osu|old)\.ppy\.sh/(?:mp|community/matches)/(\d+)(?![A-Za-z0-9_-])""",
         RegexOption.IGNORE_CASE
@@ -33,6 +36,61 @@ object OsuIntentRouter {
         """(?:^|(?<![A-Za-z0-9.-]))(?:https?://)?(?:osu|old)\.ppy\.sh/(?:users|u)/([^\s/?#<>\]\[)"']+)(?:/(?:osu|taiko|fruits|mania))?""",
         RegexOption.IGNORE_CASE
     )
+
+    private val BEATMAP_FRAGMENT_REGEX = Regex("""^[a-z]+/(\d+)$""", RegexOption.IGNORE_CASE)
+
+    private fun sanitizeUserTarget(rawSegment: String): String? {
+        val decoded = runCatching { Uri.decode(rawSegment) }.getOrDefault(rawSegment)
+            .filterNot { it.isISOControl() }
+            .trim()
+            .trimEnd('.', ',', ';', ')', ']')
+        if (decoded.isEmpty() || decoded.length > MAX_USER_TARGET_LENGTH) return null
+        if (decoded.contains("..") || decoded.contains('/') || decoded.contains('\\') ||
+            decoded.contains('?') || decoded.contains('#')
+        ) {
+            return null
+        }
+        return decoded
+    }
+
+    private fun parseOsuViewUri(data: Uri): ExternalOsuTarget? {
+        val segments = data.pathSegments.orEmpty()
+        if (segments.isEmpty()) return null
+        val first = segments[0].lowercase()
+        return when (first) {
+            "beatmapsets" -> {
+                val setId = segments.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+                val fragmentBeatmapId = data.fragment?.trim()
+                    ?.let { BEATMAP_FRAGMENT_REGEX.matchEntire(it)?.groupValues?.getOrNull(1) }
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                ExternalOsuTarget.BeatmapTarget(beatmapId = fragmentBeatmapId, beatmapsetId = setId)
+            }
+            "b", "beatmaps" -> {
+                val mapId = segments.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+                ExternalOsuTarget.BeatmapTarget(beatmapId = mapId, beatmapsetId = null)
+            }
+            "s" -> {
+                val setId = segments.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+                ExternalOsuTarget.BeatmapTarget(beatmapId = null, beatmapsetId = setId)
+            }
+            "mp" -> {
+                val matchId = segments.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+                ExternalOsuTarget.MultiplayerTarget(matchId)
+            }
+            "community" -> {
+                if (!segments.getOrNull(1).equals("matches", ignoreCase = true)) return null
+                val matchId = segments.getOrNull(2)?.toLongOrNull()?.takeIf { it > 0L } ?: return null
+                ExternalOsuTarget.MultiplayerTarget(matchId)
+            }
+            "users", "u" -> {
+                val rawUser = segments.getOrNull(1) ?: return null
+                val sanitized = sanitizeUserTarget(rawUser) ?: return null
+                ExternalOsuTarget.UserTarget(sanitized)
+            }
+            else -> null
+        }
+    }
 
     fun parseText(rawText: String): ExternalOsuTarget {
         val trimmed = rawText.trim()
@@ -63,11 +121,9 @@ object OsuIntentRouter {
         val userMatch = USER_URL_ANY_REGEX.find(trimmed)
         val rawSegment = userMatch?.groupValues?.getOrNull(1)
         if (!rawSegment.isNullOrBlank()) {
-            val decoded = Uri.decode(rawSegment)
-                .trim()
-                .trimEnd('.', ',', ';', ')', ']')
-            if (decoded.isNotEmpty()) {
-                return ExternalOsuTarget.UserTarget(decoded)
+            val sanitized = sanitizeUserTarget(rawSegment)
+            if (sanitized != null) {
+                return ExternalOsuTarget.UserTarget(sanitized)
             }
         }
 
@@ -87,7 +143,7 @@ object OsuIntentRouter {
                 }
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                     ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-                parseText(sharedText.orEmpty())
+                parseText(sharedText.orEmpty().take(MAX_SHARED_TEXT_LENGTH))
             }
             Intent.ACTION_VIEW -> {
                 val data = intent.data ?: return null
@@ -96,7 +152,7 @@ object OsuIntentRouter {
                 if ((scheme == "https" || scheme == "http") &&
                     (host == "osu.ppy.sh" || host == "old.ppy.sh")
                 ) {
-                    parseText(data.toString())
+                    parseOsuViewUri(data)
                 } else {
                     null
                 }

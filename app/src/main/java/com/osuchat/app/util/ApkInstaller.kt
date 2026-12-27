@@ -23,6 +23,11 @@ object ApkInstaller {
     }
 
     fun buildInstallIntent(context: Context, apkFile: File): Intent {
+        val updatesDirCanonical = File(context.cacheDir, "updates").canonicalPath
+        val apkCanonical = apkFile.canonicalPath
+        if (!apkFile.exists() || !apkFile.isFile || !apkCanonical.startsWith("$updatesDirCanonical${File.separator}")) {
+            throw SecurityException("APK path must be a regular file inside cacheDir/updates/")
+        }
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -41,7 +46,7 @@ object ApkInstaller {
     fun openReleaseInBrowser(context: Context, url: String): Result<Unit> = runCatching {
         val parsed = Uri.parse(url.trim())
         val scheme = parsed.scheme?.lowercase().orEmpty()
-        require(scheme == "https" || scheme == "http") { "Unsupported release URL" }
+        require(scheme == "https") { "Unsupported release URL" }
         context.startActivity(
             Intent(Intent.ACTION_VIEW, parsed).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )

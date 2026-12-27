@@ -1,7 +1,11 @@
 package com.osuchat.app.ui.screens.home
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -108,6 +112,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.AnnotatedString
@@ -122,6 +127,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.osuchat.app.data.model.TrackedPlayerAlertConfig
+import com.osuchat.app.domain.model.AudioPlaybackState
 import com.osuchat.app.domain.model.AudioQueueTrack
 import com.osuchat.app.domain.model.AuthMode
 import com.osuchat.app.domain.model.BeatmapSetSearchResult
@@ -138,7 +144,10 @@ import com.osuchat.app.domain.model.OfficialOsuChannels
 import com.osuchat.app.domain.model.OsuScoreItem
 import com.osuchat.app.domain.model.OszDownloadState
 import com.osuchat.app.domain.model.matchesNormalizedChannelSet
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.osuchat.app.ui.components.BeatmapMiniPlayerBar
+import com.osuchat.app.ui.components.osuPressScale
 import com.osuchat.app.ui.components.BookmarksBottomSheet
 import com.osuchat.app.ui.components.ConnectionStatusChip
 import com.osuchat.app.ui.components.GradeBadge
@@ -168,6 +177,7 @@ import com.osuchat.app.util.AppShortcutManager
 import com.osuchat.app.util.BeatmapUrlParser
 import com.osuchat.app.util.ExternalOsuTarget
 import com.osuchat.app.util.TrackedPlayerAlertEngine
+import kotlinx.coroutines.flow.StateFlow
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -182,6 +192,46 @@ private data class TrackedAlertsTarget(
     val avatarUrl: String = "",
     val isAlreadyTracked: Boolean = false
 )
+
+@Composable
+private fun HomeMiniPlayerSlot(
+    audioStateFlow: StateFlow<AudioPlaybackState>,
+    savedBeatmapIds: Set<Long>,
+    onTogglePlayPause: () -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onToggleBookmark: (AudioQueueTrack) -> Unit,
+    onClose: () -> Unit,
+    onOpenTrackStats: (AudioQueueTrack) -> Unit
+) {
+    val audioState by audioStateFlow.collectAsStateWithLifecycle()
+    AnimatedVisibility(
+        visible = audioState.currentTrack != null,
+        enter = slideInVertically(
+            animationSpec = tween(OsuMotion.StandardMs, easing = OsuMotion.EaseOut),
+            initialOffsetY = { it }
+        ) + fadeIn(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut)),
+        exit = slideOutVertically(
+            animationSpec = tween(OsuMotion.StandardMs, easing = OsuMotion.EaseOut),
+            targetOffsetY = { it }
+        ) + fadeOut(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut))
+    ) {
+        val currentTrack = audioState.currentTrack
+        val isBookmarked = currentTrack != null &&
+            currentTrack.beatmapId > 0L &&
+            currentTrack.beatmapId in savedBeatmapIds
+        BeatmapMiniPlayerBar(
+            audioState = audioState,
+            isBookmarked = isBookmarked,
+            onTogglePlayPause = onTogglePlayPause,
+            onPrevious = onPrevious,
+            onNext = onNext,
+            onToggleBookmark = onToggleBookmark,
+            onClose = onClose,
+            onOpenTrackStats = onOpenTrackStats
+        )
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -258,16 +308,22 @@ fun HomeScreen(
     LaunchedEffect(state.actionError) {
         val err = state.actionError
         if (!err.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(err)
-            viewModel.clearError()
+            try {
+                snackbarHostState.showSnackbar(err)
+            } finally {
+                viewModel.clearError()
+            }
         }
     }
 
     LaunchedEffect(state.actionMessage) {
         val msg = state.actionMessage
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
-            viewModel.clearMessage()
+            try {
+                snackbarHostState.showSnackbar(msg)
+            } finally {
+                viewModel.clearMessage()
+            }
         }
     }
 
@@ -668,6 +724,7 @@ fun HomeScreen(
         } else {
             (sheetSet.difficulties.lastIndex).coerceAtLeast(0)
         }
+        val oszDownloadStates by viewModel.oszDownloadStates.collectAsStateWithLifecycle()
         BeatmapStatsBottomSheet(
             beatmapSet = sheetSet,
             initialDiffIndex = initialDiffIdx,
@@ -685,7 +742,7 @@ fun HomeScreen(
             onShowMessage = viewModel::showMessage,
             savedBeatmapIds = state.savedBeatmapIds,
             onToggleSaveBeatmap = viewModel::toggleSaveBeatmap,
-            oszDownloadState = state.oszDownloadStates[sheetSet.beatmapsetId] ?: OszDownloadState.Idle,
+            oszDownloadState = oszDownloadStates[sheetSet.beatmapsetId] ?: OszDownloadState.Idle,
             onDownloadOsz = {
                 viewModel.downloadBeatmapSetOsz(sheetSet.beatmapsetId, sheetSet.artist, sheetSet.title)
             },
@@ -809,61 +866,71 @@ fun HomeScreen(
         },
         bottomBar = {
             Column {
-                AnimatedVisibility(
-                    visible = state.audioState.currentTrack != null,
-                    enter = slideInVertically(
-                        animationSpec = tween(OsuMotion.StandardMs, easing = OsuMotion.EaseOut),
-                        initialOffsetY = { it }
-                    ) + fadeIn(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut)),
-                    exit = slideOutVertically(
-                        animationSpec = tween(OsuMotion.StandardMs, easing = OsuMotion.EaseOut),
-                        targetOffsetY = { it }
-                    ) + fadeOut(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut))
-                ) {
-                    val currentTrack = state.audioState.currentTrack
-                    val isBookmarked = currentTrack != null &&
-                        currentTrack.beatmapId > 0L &&
-                        currentTrack.beatmapId in state.savedBeatmapIds
-                    BeatmapMiniPlayerBar(
-                        audioState = state.audioState,
-                        isBookmarked = isBookmarked,
-                        onTogglePlayPause = viewModel::toggleCurrentAudioTrack,
-                        onPrevious = viewModel::playPreviousAudioTrack,
-                        onNext = viewModel::playNextAudioTrack,
-                        onToggleBookmark = viewModel::toggleSaveFromQueueTrack,
-                        onClose = viewModel::stopAndClearAudio,
-                        onOpenTrackStats = { track -> miniPlayerStatsTrack = track }
-                    )
-                }
+                HomeMiniPlayerSlot(
+                    audioStateFlow = viewModel.audioState,
+                    savedBeatmapIds = state.savedBeatmapIds,
+                    onTogglePlayPause = viewModel::toggleCurrentAudioTrack,
+                    onPrevious = viewModel::playPreviousAudioTrack,
+                    onNext = viewModel::playNextAudioTrack,
+                    onToggleBookmark = viewModel::toggleSaveFromQueueTrack,
+                    onClose = viewModel::stopAndClearAudio,
+                    onOpenTrackStats = { track -> miniPlayerStatsTrack = track }
+                )
                 OsuHairlineDivider()
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    tonalElevation = 0.dp
+                val surfaces = LocalOsuSurfaces.current
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = surfaces.surfaceDefault,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp
                 ) {
-                    val surfaces = LocalOsuSurfaces.current
-                    val navItemColors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                        indicatorColor = surfaces.accentSubtle,
-                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    CompanionTab.entries.forEach { tab ->
-                        val selected = state.activeTab == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { viewModel.onCompanionTabSelected(tab) },
-                            colors = navItemColors,
-                            icon = {
-                                val iconVector = when (tab) {
-                                    CompanionTab.CHATS -> Icons.Rounded.Forum
-                                    CompanionTab.FRIENDS -> Icons.Rounded.People
-                                    CompanionTab.MULTIPLAYER -> Icons.Rounded.Groups
-                                    CompanionTab.EXPLORE -> Icons.Rounded.Explore
-                                }
-                                if (tab == CompanionTab.CHATS && (state.unreadTotal > 0 || state.hasDotOnlyUnread)) {
-                                    BadgedBox(
-                                        badge = {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = OsuSpacing.sm, vertical = OsuSpacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(OsuSpacing.xs)
+                    ) {
+                        CompanionTab.entries.forEach { tab ->
+                            val selected = state.activeTab == tab
+                            val iconVector = when (tab) {
+                                CompanionTab.CHATS -> Icons.Rounded.Forum
+                                CompanionTab.FRIENDS -> Icons.Rounded.People
+                                CompanionTab.MULTIPLAYER -> Icons.Rounded.Groups
+                                CompanionTab.EXPLORE -> Icons.Rounded.Explore
+                            }
+                            val pillColor by animateColorAsState(
+                                targetValue = if (selected) surfaces.accentSubtle else Color.Transparent,
+                                animationSpec = OsuMotion.colorSpec(),
+                                label = "navPill"
+                            )
+                            val navColor by animateColorAsState(
+                                targetValue = if (selected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                animationSpec = OsuMotion.colorSpec(),
+                                label = "navColor"
+                            )
+                            val iconScale by animateFloatAsState(
+                                targetValue = if (selected) 1.06f else 1f,
+                                animationSpec = OsuMotion.floatSpec(),
+                                label = "navIconScale"
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(OsuRadius.PillShape)
+                                    .background(pillColor)
+                                    .clickable { viewModel.onCompanionTabSelected(tab) }
+                                    .padding(vertical = OsuSpacing.xs),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(OsuSpacing.xxs)
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (tab == CompanionTab.CHATS && (state.unreadTotal > 0 || state.hasDotOnlyUnread)) {
                                             if (state.unreadTotal > 0) {
                                                 Badge {
                                                     Text(
@@ -872,17 +939,9 @@ fun HomeScreen(
                                                     )
                                                 }
                                             } else {
-                                                Badge(
-                                                    containerColor = MaterialTheme.colorScheme.error
-                                                )
+                                                Badge(containerColor = MaterialTheme.colorScheme.error)
                                             }
-                                        }
-                                    ) {
-                                        Icon(iconVector, contentDescription = tab.label)
-                                    }
-                                } else if (tab == CompanionTab.MULTIPLAYER && state.mpChannels.isNotEmpty()) {
-                                    BadgedBox(
-                                        badge = {
+                                        } else if (tab == CompanionTab.MULTIPLAYER && state.mpChannels.isNotEmpty()) {
                                             Badge {
                                                 Text(
                                                     text = state.mpChannels.size.toString(),
@@ -890,15 +949,30 @@ fun HomeScreen(
                                                 )
                                             }
                                         }
-                                    ) {
-                                        Icon(iconVector, contentDescription = tab.label)
                                     }
-                                } else {
-                                    Icon(iconVector, contentDescription = tab.label)
+                                ) {
+                                    Icon(
+                                        imageVector = iconVector,
+                                        contentDescription = tab.label,
+                                        tint = navColor,
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .graphicsLayer {
+                                                scaleX = iconScale
+                                                scaleY = iconScale
+                                            }
+                                    )
                                 }
-                            },
-                            label = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                        )
+                                Text(
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = navColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -936,14 +1010,20 @@ fun HomeScreen(
             val isConnecting = state.connectionStatus == ConnectionStatus.CONNECTING ||
                 state.connectionStatus == ConnectionStatus.RECONNECTING ||
                 state.isRefreshingConnection
-            if (isConnecting) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+            ) {
+                if (isConnecting) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    )
+                }
             }
 
             Box(
@@ -951,7 +1031,12 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                when (state.activeTab) {
+                AnimatedContent(
+                    targetState = state.activeTab,
+                    transitionSpec = { OsuMotion.tabContentTransform() },
+                    label = "homeTabContent"
+                ) { activeTab ->
+                    when (activeTab) {
                     CompanionTab.CHATS -> {
                         val channelsListPane: @Composable (Modifier) -> Unit = { paneModifier ->
                             var isChatSearchFocused by remember { mutableStateOf(false) }
@@ -1121,11 +1206,6 @@ fun HomeScreen(
                                                 OsuEmptyState(
                                                     icon = Icons.Rounded.Forum,
                                                     title = if (isFiltered) "No matching conversations" else "No conversations yet",
-                                                    subtitle = if (isFiltered) {
-                                                        "No chats match your current search or filter"
-                                                    } else {
-                                                        "Start a direct message or join an official Bancho channel"
-                                                    },
                                                     primaryActionLabel = if (isFiltered) "Reset filters" else "New chat",
                                                     onPrimaryAction = {
                                                         if (isFiltered) {
@@ -1159,6 +1239,7 @@ fun HomeScreen(
                                                     channel = channel,
                                                     isDotOnlyBadge = isDotOnly,
                                                     isSelected = isSelectedInTwoPane,
+                                                    modifier = Modifier.animateItem(),
                                                     onClick = { openChannelTarget(channel.id) },
                                                     onLongClick = { channelOptionsTargetId = channel.id },
                                                     onAvatarClick = {
@@ -1489,7 +1570,7 @@ fun HomeScreen(
                             onResolveBeatmapDetails = viewModel::resolveBeatmapDetails,
                             onLoadBeatmapScores = viewModel::loadBeatmapLeaderboard,
                             onShowMessage = viewModel::showMessage,
-                            audioState = state.audioState,
+                            audioStateFlow = viewModel.audioState,
                             onToggleAudio = viewModel::toggleBeatmapAudio,
                             onPlaySavedQueue = viewModel::playSavedBeatmapsQueue,
                             onPlaySearchResultsQueue = viewModel::playSearchResultsQueue,
@@ -1553,7 +1634,7 @@ fun HomeScreen(
                             playLaterSortDescending = state.playLaterSortDescending,
                             savedBeatmapIds = state.savedBeatmapIds,
                             isSendingQueueToInGame = state.isSendingQueueToInGame,
-                            oszDownloadStates = state.oszDownloadStates,
+                            oszDownloadStatesFlow = viewModel.oszDownloadStates,
                             onToggleSaveBeatmap = viewModel::toggleSaveBeatmap,
                             onRemoveSavedBeatmap = viewModel::removeSavedBeatmap,
                             onSelectPlayLaterTag = viewModel::selectPlayLaterTag,
@@ -1576,6 +1657,7 @@ fun HomeScreen(
                             newsError = state.newsError,
                             onRefreshNews = { viewModel.loadNewsAndSpotlights(forceRefresh = true) }
                         )
+                    }
                     }
                 }
             }
@@ -1769,11 +1851,6 @@ private fun FriendsListSection(
                             needsOAuth -> "osu! OAuth required"
                             else -> "No friends synced"
                         },
-                        subtitle = when {
-                            isFiltered -> "No friends match \"${searchQuery.trim()}\""
-                            needsOAuth -> "Sign in with OAuth for friends sync, or search players in Rankings"
-                            else -> "Sync your osu! friends list or find players in Rankings"
-                        },
                         primaryActionLabel = when {
                             isFiltered -> "Clear filter"
                             needsOAuth -> "Find players"
@@ -1802,7 +1879,7 @@ private fun FriendsListSection(
                         friend.pp?.takeIf { it.isFinite() && it >= 0.0 }?.let {
                             add("${numFmt.format(kotlin.math.round(it).toInt())}pp")
                         }
-                    }.joinToString(" · ")
+                    }.joinToString("  ")
 
                     val alertTint by animateColorAsState(
                         targetValue = if (friend.notifyOnline) {
@@ -1823,10 +1900,13 @@ private fun FriendsListSection(
                         label = "friendTrackTint"
                     )
 
+                    val friendInteraction = remember { MutableInteractionSource() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onOpenDm(friend) }
+                            .animateItem()
+                            .osuPressScale(interactionSource = friendInteraction)
+                            .clickable(interactionSource = friendInteraction, indication = LocalIndication.current) { onOpenDm(friend) }
                             .padding(horizontal = OsuSpacing.lg, vertical = OsuSpacing.md),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2629,7 +2709,6 @@ private fun TwoPaneEmptyChatPlaceholder(
             OsuEmptyState(
                 icon = Icons.Rounded.Forum,
                 title = "Select a conversation",
-                subtitle = "Choose a channel or direct message on the left",
                 primaryActionLabel = "New chat",
                 onPrimaryAction = onStartNewChat
             )
@@ -2645,7 +2724,8 @@ private fun ChannelListRow(
     isSelected: Boolean = false,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
-    onAvatarClick: () -> Unit
+    onAvatarClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val surfaces = LocalOsuSurfaces.current
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -2654,27 +2734,18 @@ private fun ChannelListRow(
         animationSpec = OsuMotion.colorSpec(),
         label = "channelRowBg"
     )
+    val rowInteraction = remember { MutableInteractionSource() }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .osuPressScale(interactionSource = rowInteraction)
             .background(rowBg)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
     ) {
-        if (isSelected) {
-            Box(modifier = Modifier.matchParentSize()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .width(OsuRadius.accentBar)
-                        .fillMaxHeight()
-                        .background(MaterialTheme.colorScheme.primary)
-                )
-            }
-        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

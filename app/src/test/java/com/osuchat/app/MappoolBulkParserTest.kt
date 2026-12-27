@@ -45,6 +45,19 @@ class MappoolBulkParserTest {
     }
 
     @Test
+    fun parseBulkText_ignoresSetOnlyBeatmapUrlsWithoutDifficultyId() {
+        val raw = """
+            NM1 https://osu.ppy.sh/beatmapsets/1200000
+            NM2 https://osu.ppy.sh/s/1200001
+            NM3 https://osu.ppy.sh/beatmapsets/1200000#osu/2637364
+        """.trimIndent()
+        val parsed = MappoolBulkParser.parseBulkText(raw)
+        assertEquals(1, parsed.size)
+        assertEquals("NM3", parsed[0].slotTag)
+        assertEquals(2637364L, parsed[0].beatmapId)
+    }
+
+    @Test
     fun parseBulkText_parsesSlotPairsWithSpaceTabColonAndMapsTournamentMods() {
         val raw = """
             NM1 2637362

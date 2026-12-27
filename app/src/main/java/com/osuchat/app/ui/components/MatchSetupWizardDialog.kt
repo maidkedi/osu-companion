@@ -335,7 +335,7 @@ fun MatchSetupWizardDialog(
                                     Text(
                                         text = tmpl.name,
                                         style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontWeight = FontWeight.Medium,
                                         color = chipFg,
                                         maxLines = 1,
                                         softWrap = false,
@@ -844,7 +844,7 @@ private fun WizardSegmentChoice(
             Text(
                 text = label,
                 style = style,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = FontWeight.Medium,
                 color = textColor,
                 maxLines = 1,
                 softWrap = false,

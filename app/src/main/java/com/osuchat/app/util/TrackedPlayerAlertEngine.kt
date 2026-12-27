@@ -4,6 +4,7 @@ import com.osuchat.app.data.model.TrackedPlayerAlertConfig
 import com.osuchat.app.domain.model.OsuScoreItem
 import java.text.NumberFormat
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -248,7 +249,8 @@ object TrackedPlayerAlertEngine {
 
     fun parseIsoEpochMs(isoTimestamp: String?): Long? {
         val raw = isoTimestamp?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull()
+        return runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli() }
+            .getOrElse { runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull() }
     }
 
     fun formatModeDisplay(mode: String?): String = when (TrackedPlayerAlertConfig.normalizeMode(mode)) {
@@ -319,7 +321,7 @@ object TrackedPlayerAlertEngine {
                 c.beatmapTitle.ifBlank { "Beatmap" }
             }
             val diffPart = if (c.beatmapVersion.isNotBlank()) " [${c.beatmapVersion}]" else ""
-            val accPercent = if (c.accuracy <= 1.0) c.accuracy * 100.0 else c.accuracy
+            val accPercent = c.accuracy.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0) ?: 0.0
             val accFormatted = String.format(Locale.US, "%.2f%%", accPercent)
             val ppPart = c.pp?.takeIf { it.isFinite() && it >= 0.0 }?.let {
                 "${NumberFormat.getIntegerInstance(Locale.US).format(it.roundToInt())} pp"

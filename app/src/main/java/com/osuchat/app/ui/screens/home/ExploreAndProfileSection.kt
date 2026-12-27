@@ -4,7 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -120,6 +123,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.osuchat.app.domain.model.AudioPlaybackState
 import com.osuchat.app.domain.model.AudioQueueTrack
@@ -160,6 +164,7 @@ import com.osuchat.app.ui.components.RosuPpEngineEntryPoint
 import com.osuchat.app.ui.components.StarRatingBadge
 import com.osuchat.app.ui.components.countryCodeToFlagEmoji
 import com.osuchat.app.ui.components.osuModeVisual
+import com.osuchat.app.ui.components.osuPressScale
 import com.osuchat.app.ui.components.rememberRosuSimulationState
 import com.osuchat.app.ui.theme.LocalOsuSurfaces
 import com.osuchat.app.ui.theme.OsuMotion
@@ -178,6 +183,9 @@ import com.osuchat.app.util.OsuBeatmapCalculator
 import com.osuchat.app.util.OsuDiffspikeParser
 import com.osuchat.app.util.RankPpMath
 import dagger.hilt.android.EntryPointAccessors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -233,7 +241,7 @@ fun ExploreAndProfileSection(
     onResolveBeatmapDetails: suspend (beatmapId: Long) -> Result<BeatmapMetadata>,
     onLoadBeatmapScores: suspend (beatmapId: Long, mode: String?) -> Result<List<OsuScoreItem>> = { _, _ -> Result.success(emptyList()) },
     onShowMessage: (String) -> Unit,
-    audioState: AudioPlaybackState,
+    audioStateFlow: StateFlow<AudioPlaybackState>,
     onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit,
     onPlaySavedQueue: (List<SavedBeatmapItem>, Int) -> Unit = { _, _ -> },
     onPlaySearchResultsQueue: (List<BeatmapSetSearchResult>, Int, BeatmapMetadata?) -> Unit = { _, _, _ -> },
@@ -283,7 +291,7 @@ fun ExploreAndProfileSection(
     playLaterSortDescending: Boolean = true,
     savedBeatmapIds: Set<Long> = emptySet(),
     isSendingQueueToInGame: Boolean = false,
-    oszDownloadStates: Map<Long, OszDownloadState> = emptyMap(),
+    oszDownloadStatesFlow: StateFlow<Map<Long, OszDownloadState>>,
     onToggleSaveBeatmap: (SavedBeatmapItem) -> Unit = {},
     onRemoveSavedBeatmap: (Long) -> Unit = {},
     onSelectPlayLaterTag: (String?) -> Unit = {},
@@ -307,11 +315,15 @@ fun ExploreAndProfileSection(
     onRefreshNews: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    LaunchedEffect(audioState.error) {
-        val err = audioState.error
-        if (!err.isNullOrBlank()) {
-            onShowMessage(err)
-        }
+    LaunchedEffect(audioStateFlow) {
+        audioStateFlow
+            .map { it.error }
+            .distinctUntilChanged()
+            .collect { err ->
+                if (!err.isNullOrBlank()) {
+                    onShowMessage(err)
+                }
+            }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -337,7 +349,13 @@ fun ExploreAndProfileSection(
         }
         OsuHairlineDivider()
 
-        when (subTab) {
+        AnimatedContent(
+            targetState = subTab,
+            transitionSpec = { OsuMotion.tabContentTransform() },
+            label = "exploreSubTabContent",
+            modifier = Modifier.weight(1f)
+        ) { activeSubTab ->
+            when (activeSubTab) {
             ExploreSubTab.BEATMAPS -> {
                 BeatmapsExploreTab(
                     filter = beatmapFilter,
@@ -366,13 +384,13 @@ fun ExploreAndProfileSection(
                     onLoadBeatmapScores = onLoadBeatmapScores,
                     onShowMessage = onShowMessage,
                     onOpenPlayerProfile = onOpenPlayerProfile,
-                    audioState = audioState,
+                    audioStateFlow = audioStateFlow,
                     onToggleAudio = onToggleAudio,
                     onPlaySearchResultsQueue = onPlaySearchResultsQueue,
                     savedBeatmaps = savedBeatmaps,
                     savedBeatmapIds = savedBeatmapIds,
                     isSendingQueueToInGame = isSendingQueueToInGame,
-                    oszDownloadStates = oszDownloadStates,
+                    oszDownloadStatesFlow = oszDownloadStatesFlow,
                     onToggleSaveBeatmap = onToggleSaveBeatmap,
                     onDownloadOsz = onDownloadOsz,
                     onShareOsz = onShareOsz,
@@ -406,8 +424,8 @@ fun ExploreAndProfileSection(
                     sortOption = playLaterSortOption,
                     sortDescending = playLaterSortDescending,
                     isSendingAll = isSendingQueueToInGame,
-                    audioState = audioState,
-                    oszDownloadStates = oszDownloadStates,
+                    audioStateFlow = audioStateFlow,
+                    oszDownloadStatesFlow = oszDownloadStatesFlow,
                     onToggleAudio = onToggleAudio,
                     onPlaySavedQueue = onPlaySavedQueue,
                     onSelectTag = onSelectPlayLaterTag,
@@ -505,6 +523,7 @@ fun ExploreAndProfileSection(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -559,13 +578,13 @@ private fun BeatmapsExploreTab(
     onLoadBeatmapScores: suspend (beatmapId: Long, mode: String?) -> Result<List<OsuScoreItem>>,
     onOpenPlayerProfile: (String) -> Unit,
     onShowMessage: (String) -> Unit,
-    audioState: AudioPlaybackState,
+    audioStateFlow: StateFlow<AudioPlaybackState>,
     onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit,
     onPlaySearchResultsQueue: (List<BeatmapSetSearchResult>, Int, BeatmapMetadata?) -> Unit,
     savedBeatmaps: List<SavedBeatmapItem>,
     savedBeatmapIds: Set<Long>,
     isSendingQueueToInGame: Boolean,
-    oszDownloadStates: Map<Long, OszDownloadState>,
+    oszDownloadStatesFlow: StateFlow<Map<Long, OszDownloadState>>,
     onToggleSaveBeatmap: (SavedBeatmapItem) -> Unit,
     onDownloadOsz: (beatmapsetId: Long, artist: String, title: String) -> Unit,
     onShareOsz: (context: Context, beatmapsetId: Long, artist: String, title: String) -> Unit,
@@ -637,8 +656,20 @@ private fun BeatmapsExploreTab(
     var selectedDiffIndexForStats by remember { mutableIntStateOf(0) }
 
     val surfaces = LocalOsuSurfaces.current
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val controlShape = RoundedCornerShape(OsuRadius.md)
+    val audioState by remember(audioStateFlow) {
+        audioStateFlow
+            .map {
+                AudioPlaybackState(
+                    beatmapsetId = it.beatmapsetId,
+                    isPlaying = it.isPlaying,
+                    isPreparing = it.isPreparing
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = AudioPlaybackState())
+    val oszDownloadStates by oszDownloadStatesFlow.collectAsStateWithLifecycle()
 
     selectedSetForStats?.let { set ->
         BeatmapStatsBottomSheet(
@@ -711,9 +742,9 @@ private fun BeatmapsExploreTab(
                                 ) ?: "2:15"
                                 Text(
                                     text = if (recommendationProfile.isFallback) {
-                                        "4.5–5.5★ window (${recommendationProfile.modeName}) • Sign in for Top 100 fit"
+                                        "4.5–5.5★ window (${recommendationProfile.modeName})"
                                     } else {
-                                        "${recommendationProfile.modeName} • $avgLen avg • ${recommendationProfile.primaryModBucket} focus"
+                                        "${recommendationProfile.modeName}, $avgLen avg, ${recommendationProfile.primaryModBucket} focus"
                                     },
                                     style = MaterialTheme.typography.labelSmall.tnum(),
                                     color = surfaces.textSecondary,
@@ -857,7 +888,7 @@ private fun BeatmapsExploreTab(
                                         "— BPM"
                                     }
                                     Text(
-                                        text = "by ${set.creator} • $bpmText",
+                                        text = "by ${set.creator}, $bpmText",
                                         style = MaterialTheme.typography.labelSmall.tnum(),
                                         color = surfaces.textSecondary,
                                         maxLines = 1,
@@ -1377,6 +1408,7 @@ private fun BeatmapsExploreTab(
                     shape = cardShape,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .osuPressScale()
                         .clickable {
                             selectedDiffIndexForStats = selectedDiffIndex
                             selectedSetForStats = set
@@ -1407,13 +1439,33 @@ private fun BeatmapsExploreTab(
                                 )
                                 val bpmText = if (set.bpm.isFinite()) "${set.bpm.roundToInt()} BPM" else "— BPM"
                                 val statusDisplay = set.status.trim().lowercase(Locale.US).replaceFirstChar { it.uppercase() }
-                                Text(
-                                    text = "by ${set.creator} • $statusDisplay • $bpmText",
-                                    style = MaterialTheme.typography.labelSmall.tnum(),
-                                    color = surfaces.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                                ) {
+                                    Text(
+                                        text = "by ${set.creator}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = surfaces.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Text(
+                                        text = statusDisplay,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = surfaces.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    Text(
+                                        text = bpmText,
+                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                        color = surfaces.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                                 Spacer(Modifier.height(OsuSpacing.xs))
                                 if (chosenDiff != null) {
                                     Row(
@@ -1486,21 +1538,11 @@ private fun BeatmapsExploreTab(
                                         animationSpec = OsuMotion.colorSpec(),
                                         label = "diffBg"
                                     )
-                                    val borderColor by animateColorAsState(
-                                        targetValue = if (selected) {
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
-                                        } else {
-                                            MaterialTheme.colorScheme.outlineVariant
-                                        },
-                                        animationSpec = OsuMotion.colorSpec(),
-                                        label = "diffBorder"
-                                    )
                                     Row(
                                         modifier = Modifier
                                             .heightIn(min = 36.dp)
                                             .clip(diffShape)
                                             .background(bgColor)
-                                            .border(OsuRadius.hairline, borderColor, diffShape)
                                             .clickable { selectedDiffIndex = idx }
                                             .padding(horizontal = OsuSpacing.sm, vertical = OsuSpacing.xs),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1515,7 +1557,7 @@ private fun BeatmapsExploreTab(
                                         Text(
                                             text = d.version,
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontWeight = FontWeight.Medium,
                                             color = if (selected) {
                                                 MaterialTheme.colorScheme.primary
                                             } else {
@@ -1583,15 +1625,6 @@ private fun DropdownTriggerChip(
         animationSpec = OsuMotion.colorSpec(),
         label = "dropdownChipBg"
     )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
-        } else {
-            MaterialTheme.colorScheme.outlineVariant
-        },
-        animationSpec = OsuMotion.colorSpec(),
-        label = "dropdownChipBorder"
-    )
     val contentColor by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         animationSpec = OsuMotion.colorSpec(),
@@ -1602,7 +1635,6 @@ private fun DropdownTriggerChip(
             .height(32.dp)
             .clip(shape)
             .background(bgColor)
-            .border(OsuRadius.hairline, borderColor, shape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(start = OsuSpacing.md, end = OsuSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
@@ -1611,7 +1643,7 @@ private fun DropdownTriggerChip(
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = FontWeight.Medium,
             color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1893,21 +1925,11 @@ internal fun BeatmapStatsBottomSheet(
                                 animationSpec = OsuMotion.colorSpec(),
                                 label = "sheetDiffBg"
                             )
-                            val borderColor by animateColorAsState(
-                                targetValue = if (selected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
-                                } else {
-                                    MaterialTheme.colorScheme.outlineVariant
-                                },
-                                animationSpec = OsuMotion.colorSpec(),
-                                label = "sheetDiffBorder"
-                            )
                             Row(
                                 modifier = Modifier
                                     .heightIn(min = 32.dp)
                                     .clip(diffShape)
                                     .background(bgColor)
-                                    .border(OsuRadius.hairline, borderColor, diffShape)
                                     .clickable { activeDiffIndex = idx }
                                     .padding(horizontal = OsuSpacing.sm, vertical = OsuSpacing.xs),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2317,7 +2339,7 @@ private fun BeatmapDiffspikeGraphCard(
                     )
                     val subtitle = when {
                         isLoading -> "Parsing .osu hit objects…"
-                        profile != null -> "Avg ${String.format(Locale.US, "%.1f", profile.averageObjectsPerSecond)} obj/s • ${profile.totalObjects} objects"
+                        profile != null -> "Avg ${String.format(Locale.US, "%.1f", profile.averageObjectsPerSecond)} obj/s, ${profile.totalObjects} objects"
                         else -> "Density graph unavailable offline"
                     }
                     Text(
@@ -2354,13 +2376,12 @@ private fun BeatmapDiffspikeGraphCard(
                         .clip(RoundedCornerShape(OsuRadius.sm))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 )
-            } else if (profile != null && profile.buckets.size >= 2) {
+            } else if (profile != null && profile.buckets.isNotEmpty()) {
                 val trackGridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                 val graphBg = MaterialTheme.colorScheme.surfaceContainer
                 val peakColor = MaterialTheme.colorScheme.primary
                 val buckets = profile.buckets
                 val reusableLinePath = remember { Path() }
-                val reusableAreaPath = remember { Path() }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2395,66 +2416,63 @@ private fun BeatmapDiffspikeGraphCard(
                         }
 
                         val linePath = reusableLinePath.apply { rewind() }
-                        val areaPath = reusableAreaPath.apply { rewind() }
                         val stepX = w / (buckets.size - 1).coerceAtLeast(1).toFloat()
                         fun safeNorm(v: Float): Float = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
 
-                        buckets.forEachIndexed { idx, bucket ->
-                            val x = idx * stepX
-                            val y = h - (safeNorm(bucket.normalizedIntensity) * (h * 0.88f)) - (h * 0.04f)
-                            if (idx == 0) {
-                                linePath.moveTo(x, y)
-                                areaPath.moveTo(x, h)
-                                areaPath.lineTo(x, y)
-                            } else {
-                                val prevY = h - (safeNorm(buckets[idx - 1].normalizedIntensity) * (h * 0.88f)) - (h * 0.04f)
-                                val prevX = (idx - 1) * stepX
-                                val midX = (prevX + x) * 0.5f
-                                linePath.cubicTo(midX, prevY, midX, y, x, y)
-                                areaPath.cubicTo(midX, prevY, midX, y, x, y)
-                            }
-                            if (idx == buckets.lastIndex) {
-                                areaPath.lineTo(x, h)
-                                areaPath.close()
-                            }
-                        }
-
-                        drawPath(
-                            path = areaPath,
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    peakColor.copy(alpha = 0.34f),
-                                    peakColor.copy(alpha = 0.04f)
-                                ),
-                                startY = 0f,
-                                endY = h
+                        if (buckets.size == 1) {
+                            val cx = w * 0.5f
+                            val cy = h - (safeNorm(buckets[0].normalizedIntensity) * (h * 0.88f)) - (h * 0.04f)
+                            val outerHalf = 3.dp.toPx()
+                            val innerHalf = 2.dp.toPx()
+                            drawRect(
+                                color = graphBg,
+                                topLeft = Offset(cx - outerHalf, cy - outerHalf),
+                                size = androidx.compose.ui.geometry.Size(outerHalf * 2f, outerHalf * 2f)
                             )
-                        )
-                        drawPath(
-                            path = linePath,
-                            color = peakColor,
-                            style = Stroke(
-                                width = 2.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round
+                            drawRect(
+                                color = peakColor,
+                                topLeft = Offset(cx - innerHalf, cy - innerHalf),
+                                size = androidx.compose.ui.geometry.Size(innerHalf * 2f, innerHalf * 2f)
                             )
-                        )
-
-                        // Highlight peak diffspike crests
-                        buckets.forEachIndexed { idx, bucket ->
-                            if (bucket.isPeakDiffspike) {
+                        } else {
+                            buckets.forEachIndexed { idx, bucket ->
                                 val x = idx * stepX
                                 val y = h - (safeNorm(bucket.normalizedIntensity) * (h * 0.88f)) - (h * 0.04f)
-                                drawCircle(
-                                    color = graphBg,
-                                    radius = 2.5.dp.toPx(),
-                                    center = Offset(x, y)
+                                if (idx == 0) {
+                                    linePath.moveTo(x, y)
+                                } else {
+                                    linePath.lineTo(x, y)
+                                }
+                            }
+
+                            drawPath(
+                                path = linePath,
+                                color = peakColor,
+                                style = Stroke(
+                                    width = 2.dp.toPx(),
+                                    cap = StrokeCap.Square,
+                                    join = StrokeJoin.Miter
                                 )
-                                drawCircle(
-                                    color = peakColor,
-                                    radius = 1.6.dp.toPx(),
-                                    center = Offset(x, y)
-                                )
+                            )
+
+                            // Highlight peak diffspike crests with square marks
+                            val outerHalf = 2.5.dp.toPx()
+                            val innerHalf = 1.6.dp.toPx()
+                            buckets.forEachIndexed { idx, bucket ->
+                                if (bucket.isPeakDiffspike) {
+                                    val x = idx * stepX
+                                    val y = h - (safeNorm(bucket.normalizedIntensity) * (h * 0.88f)) - (h * 0.04f)
+                                    drawRect(
+                                        color = graphBg,
+                                        topLeft = Offset(x - outerHalf, y - outerHalf),
+                                        size = androidx.compose.ui.geometry.Size(outerHalf * 2f, outerHalf * 2f)
+                                    )
+                                    drawRect(
+                                        color = peakColor,
+                                        topLeft = Offset(x - innerHalf, y - innerHalf),
+                                        size = androidx.compose.ui.geometry.Size(innerHalf * 2f, innerHalf * 2f)
+                                    )
+                                }
                             }
                         }
                     }
@@ -2537,7 +2555,7 @@ private fun BeatmapLeaderboardRow(
         String.format(Locale.US, "%.2f%%", score.accuracy),
         "${numFmt.format(score.maxCombo)}x",
         numFmt.format(score.score)
-    ).joinToString(" • ")
+    ).joinToString(", ")
 
     Row(
         modifier = Modifier
@@ -2859,7 +2877,7 @@ private fun RankingsAndSearchTab(
                                 val flag = countryCodeToFlagEmoji(player.countryCode)
                                 add(if (flag.isNotEmpty()) "$flag ${player.countryCode}" else player.countryCode)
                             }
-                        }.joinToString(" • ")
+                        }.joinToString(", ")
                         if (statsLine.isNotEmpty()) {
                             Text(
                                 text = statsLine,
@@ -2998,7 +3016,7 @@ private fun CountryPickerBottomSheet(
                             Text(
                                 text = "Global (All Countries)",
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (selectedCode.isBlank()) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = FontWeight.Medium,
                                 color = if (selectedCode.isBlank()) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
@@ -3040,7 +3058,7 @@ private fun CountryPickerBottomSheet(
                         Text(
                             text = option.name,
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = FontWeight.Medium,
                             color = if (isSelected) {
                                 MaterialTheme.colorScheme.primary
                             } else {
@@ -3122,7 +3140,7 @@ private fun RankPpCalculatorTab(
     var inputText by rememberSaveable { mutableStateOf("10000") }
     var inputError by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val controlShape = RoundedCornerShape(OsuRadius.md)
 
     val triggerLookup = {
@@ -3349,7 +3367,7 @@ private fun RankPpCalculatorTab(
                                 val ppLabel = RankPpMath.sanitizeFiniteNonNegative(p.pp)
                                     ?.let { String.format(Locale.US, "%,.1f pp", it) } ?: "—"
                                 Text(
-                                    text = "$rankLabel • $ppLabel",
+                                    text = "$rankLabel, $ppLabel",
                                     style = MaterialTheme.typography.labelSmall.tnum(),
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 1,
@@ -3555,7 +3573,7 @@ private fun TargetRankRoadmapCard(
                         val rankTxt = RankPpMath.sanitizeRank(prof.globalRank)?.let { "#${numFmt.format(it)}" } ?: "Unranked"
                         val ppTxt = RankPpMath.sanitizeFiniteNonNegative(prof.pp)
                             ?.let { "${numFmt.format(it.roundToInt())}pp" } ?: "—"
-                        "${prof.username}: $rankTxt • $ppTxt"
+                        "${prof.username}: $rankTxt, $ppTxt"
                     } ?: "Sign in with osu! for personalized PP gap"
                     Text(
                         text = selfSummary,
@@ -3747,8 +3765,8 @@ private fun PlayLaterQueueTab(
     sortOption: PlayLaterSortOption,
     sortDescending: Boolean,
     isSendingAll: Boolean,
-    audioState: AudioPlaybackState,
-    oszDownloadStates: Map<Long, OszDownloadState>,
+    audioStateFlow: StateFlow<AudioPlaybackState>,
+    oszDownloadStatesFlow: StateFlow<Map<Long, OszDownloadState>>,
     onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit,
     onPlaySavedQueue: (List<SavedBeatmapItem>, Int) -> Unit,
     onSelectTag: (String?) -> Unit,
@@ -3765,8 +3783,20 @@ private fun PlayLaterQueueTab(
 ) {
     val context = LocalContext.current
     val surfaces = LocalOsuSurfaces.current
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val controlShape = RoundedCornerShape(OsuRadius.md)
+    val audioState by remember(audioStateFlow) {
+        audioStateFlow
+            .map {
+                AudioPlaybackState(
+                    beatmapsetId = it.beatmapsetId,
+                    isPlaying = it.isPlaying,
+                    isPreparing = it.isPreparing
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = AudioPlaybackState())
+    val oszDownloadStates by oszDownloadStatesFlow.collectAsStateWithLifecycle()
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var tagEditingItem by remember { mutableStateOf<SavedBeatmapItem?>(null) }
 
@@ -3993,6 +4023,7 @@ private fun PlayLaterQueueTab(
                     shape = cardShape,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .osuPressScale()
                         .clickable {
                             runCatching {
                                 context.startActivity(
@@ -4028,12 +4059,12 @@ private fun PlayLaterQueueTab(
                                 )
                                 val bpmLabel = if (item.bpm.isFinite()) "${item.bpm.roundToInt()} BPM" else "— BPM"
                                 val durationSuffix = if (item.totalLengthSeconds > 0) {
-                                    " • ${BeatmapUrlParser.formatDuration(item.totalLengthSeconds)}"
+                                    " ${BeatmapUrlParser.formatDuration(item.totalLengthSeconds)}"
                                 } else {
                                     ""
                                 }
                                 Text(
-                                    text = "by ${item.creator} • $bpmLabel$durationSuffix",
+                                    text = "by ${item.creator}, $bpmLabel$durationSuffix",
                                     style = MaterialTheme.typography.labelSmall.tnum(),
                                     color = surfaces.textSecondary,
                                     maxLines = 1,
@@ -4381,6 +4412,12 @@ private fun NewsAndSpotlightsTab(
 
     val hasAnyItems = feed.news.isNotEmpty() || feed.spotlights.isNotEmpty()
 
+    val distinctSpotlights = remember(feed.spotlights) {
+        feed.spotlights.distinctBy { it.id }
+    }
+    val distinctNews = remember(feed.news) {
+        feed.news.distinctBy { it.id }
+    }
     PullToRefreshBox(
         isRefreshing = isLoading && hasAnyItems,
         onRefresh = onRefresh,
@@ -4399,7 +4436,7 @@ private fun NewsAndSpotlightsTab(
                 ) {
                     Text(
                         text = if (hasAnyItems) {
-                            "${feed.spotlights.size} spotlights • ${feed.news.size} posts"
+                            "${feed.spotlights.size} spotlights, ${feed.news.size} posts"
                         } else {
                             "Official Feed"
                         },
@@ -4443,13 +4480,13 @@ private fun NewsAndSpotlightsTab(
                     ExploreErrorCard(message = errorMessage, onRetry = onRefresh)
                 }
             } else {
-                if (feed.spotlights.isNotEmpty()) {
+                if (distinctSpotlights.isNotEmpty()) {
                     item(key = "spotlights_section", contentType = "spotlights_row") {
                         Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)) {
                             OsuSectionHeader(title = "Seasonal Spotlights")
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(OsuSpacing.md)) {
                                 items(
-                                    items = feed.spotlights.distinctBy { it.id },
+                                    items = distinctSpotlights,
                                     key = { it.id },
                                     contentType = { "spotlight_card" }
                                 ) { spotlight ->
@@ -4464,12 +4501,12 @@ private fun NewsAndSpotlightsTab(
                     }
                 }
 
-                if (feed.news.isNotEmpty()) {
+                if (distinctNews.isNotEmpty()) {
                     item(key = "news_section_label", contentType = "section_header") {
                         OsuSectionHeader(title = "Latest News")
                     }
                     items(
-                        items = feed.news.distinctBy { it.id },
+                        items = distinctNews,
                         key = { it.id },
                         contentType = { "news_card" }
                     ) { post ->
@@ -4478,7 +4515,7 @@ private fun NewsAndSpotlightsTab(
                             onClick = { openUrl(post.url) }
                         )
                     }
-                } else if (feed.spotlights.isEmpty()) {
+                } else if (distinctSpotlights.isEmpty()) {
                     item(key = "news_empty", contentType = "empty") {
                         ExploreEmptyCard(
                             title = "No news posts available",
@@ -4506,9 +4543,10 @@ private fun SpotlightFeedCard(
         .lowercase(Locale.US)
         .replaceFirstChar { it.uppercase() }
     FlatCard(
-        shape = RoundedCornerShape(OsuRadius.lg),
+        shape = RoundedCornerShape(OsuRadius.xl),
         modifier = Modifier
             .width(232.dp)
+            .osuPressScale()
             .clickable(onClick = onClick)
     ) {
         Column(
@@ -4558,9 +4596,10 @@ private fun NewsPostCard(
 ) {
     val surfaces = LocalOsuSurfaces.current
     FlatCard(
-        shape = RoundedCornerShape(OsuRadius.lg),
+        shape = RoundedCornerShape(OsuRadius.xl),
         modifier = Modifier
             .fillMaxWidth()
+            .osuPressScale()
             .clickable(onClick = onClick)
     ) {
         post.imageUrl?.takeIf { it.isNotBlank() }?.let { img ->
@@ -4599,13 +4638,6 @@ private fun NewsPostCard(
                             color = surfaces.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (authorPart != null && datePart != null) {
-                        Text(
-                            text = "•",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = surfaces.textMuted
                         )
                     }
                     datePart?.let {

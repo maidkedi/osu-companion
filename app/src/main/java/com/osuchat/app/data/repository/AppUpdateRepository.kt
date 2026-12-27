@@ -20,7 +20,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -28,8 +31,10 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 
 data class GitHubReleaseDto(
@@ -108,11 +113,12 @@ class AppUpdateRepository internal constructor(
     constructor(
         @ApplicationContext context: Context,
         prefs: UserPreferencesDataStore,
-        gson: Gson
+        gson: Gson,
+        @Named("lightweight") okHttpClient: OkHttpClient
     ) : this(
         cacheRootDir = context.cacheDir,
         gson = gson,
-        client = buildStandaloneClient(),
+        client = buildClientFrom(okHttpClient),
         latestReleaseUrl = DEFAULT_LATEST_RELEASE_URL,
         currentVersionName = BuildConfig.VERSION_NAME,
         userAgent = "OsuCompanion/${BuildConfig.VERSION_NAME}",
@@ -124,6 +130,7 @@ class AppUpdateRepository internal constructor(
     )
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val finalizeMutex = Mutex()
     private var downloadJob: Job? = null
 
     private val _dialogState = MutableStateFlow<AppUpdateDialogState>(AppUpdateDialogState.Hidden)
@@ -192,13 +199,18 @@ class AppUpdateRepository internal constructor(
                     ?: return@withContext UpdateCheckResult.Error("No APK found in release $remoteTag")
 
                 val downloadUrl = apkAsset.browserDownloadUrl?.trim().orEmpty()
+                if (!isAllowedUpdateUrl(downloadUrl, allowLocalhost = isLocalhostUrl(latestReleaseUrl))) {
+                    return@withContext UpdateCheckResult.Error("Untrusted update download URL")
+                }
+                val safeReleaseUrl = release.htmlUrl?.trim()
+                    ?.takeIf { it.isNotBlank() && isAllowedUpdateUrl(it, allowLocalhost = false) }
+                    ?: DEFAULT_RELEASE_PAGE_URL
                 val updateInfo = AppUpdateInfo(
                     versionTag = remoteTag,
                     versionName = normalizeVersionString(remoteTag),
                     releaseName = release.name?.trim().takeUnless { it.isNullOrBlank() } ?: remoteTag,
                     releaseNotes = release.body?.trim().orEmpty(),
-                    releaseUrl = release.htmlUrl?.trim().takeUnless { it.isNullOrBlank() }
-                        ?: DEFAULT_RELEASE_PAGE_URL,
+                    releaseUrl = safeReleaseUrl,
                     apkDownloadUrl = downloadUrl,
                     apkFileName = apkAsset.name?.trim().takeUnless { it.isNullOrBlank() } ?: APK_FILE_NAME,
                     apkSizeBytes = (apkAsset.size ?: 0L).coerceAtLeast(0L),
@@ -217,12 +229,15 @@ class AppUpdateRepository internal constructor(
     }
 
     fun downloadApk(downloadUrl: String, expectedDigest: String? = null): Flow<ApkDownloadProgress> = flow {
-        val updatesDir = File(cacheRootDir, UPDATES_DIR_NAME).apply { mkdirs() }
-        val partFile = File(updatesDir, APK_PART_FILE_NAME)
-        val finalFile = File(updatesDir, APK_FILE_NAME)
-        if (partFile.exists()) {
-            partFile.delete()
+        val allowLocalhost = isLocalhostUrl(latestReleaseUrl)
+        if (!isAllowedUpdateUrl(downloadUrl, allowLocalhost = allowLocalhost)) {
+            emit(ApkDownloadProgress.Failed("Untrusted update download URL"))
+            return@flow
         }
+
+        val updatesDir = File(cacheRootDir, UPDATES_DIR_NAME).apply { mkdirs() }
+        val partFile = File(updatesDir, "osucompanion_update_${UUID.randomUUID().toString().take(8)}.apk.part")
+        val finalFile = File(updatesDir, APK_FILE_NAME)
 
         val request = Request.Builder()
             .url(downloadUrl)
@@ -241,6 +256,10 @@ class AppUpdateRepository internal constructor(
 
         try {
             call.execute().use { response ->
+                if (!isAllowedUpdateUrl(response.request.url.toString(), allowLocalhost = allowLocalhost)) {
+                    emit(ApkDownloadProgress.Failed("Untrusted update redirect host"))
+                    return@flow
+                }
                 if (!response.isSuccessful) {
                     emit(ApkDownloadProgress.Failed("Download failed (HTTP ${response.code})"))
                     return@flow
@@ -297,35 +316,39 @@ class AppUpdateRepository internal constructor(
                     val actualSha256 = sha256.digest().joinToString("") { "%02x".format(Locale.US, it) }
                     if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
                         partFile.delete()
-                        finalFile.delete()
+                        finalizeMutex.withLock { finalFile.delete() }
                         emit(ApkDownloadProgress.Failed("APK integrity check failed (SHA-256 mismatch)"))
                         return@flow
                     }
                 }
 
-                if (finalFile.exists() && !finalFile.delete()) {
-                    partFile.delete()
-                    emit(ApkDownloadProgress.Failed("Could not replace previous installer"))
+                val finalizedError = finalizeMutex.withLock {
+                    if (finalFile.exists() && !finalFile.delete()) {
+                        partFile.delete()
+                        return@withLock "Could not replace previous installer"
+                    }
+                    if (!partFile.renameTo(finalFile)) {
+                        partFile.delete()
+                        return@withLock "Could not finalize downloaded APK"
+                    }
+                    // Remove any legacy pre-rebrand installer left in cache/updates/
+                    runCatching { File(updatesDir, LEGACY_APK_FILE_NAME).delete() }
+                    runCatching { File(updatesDir, LEGACY_APK_PART_FILE_NAME).delete() }
+                    null
+                }
+                if (finalizedError != null) {
+                    emit(ApkDownloadProgress.Failed(finalizedError))
                     return@flow
                 }
-
-                if (!partFile.renameTo(finalFile)) {
-                    partFile.delete()
-                    emit(ApkDownloadProgress.Failed("Could not finalize downloaded APK"))
-                    return@flow
-                }
-                // Remove any legacy pre-rebrand installer left in cache/updates/
-                runCatching { File(updatesDir, LEGACY_APK_FILE_NAME).delete() }
-                runCatching { File(updatesDir, LEGACY_APK_PART_FILE_NAME).delete() }
 
                 emit(ApkDownloadProgress.Downloading(downloaded, totalBytes.takeIf { it > 0L } ?: downloaded))
                 emit(ApkDownloadProgress.Completed(finalFile))
             }
         } catch (e: CancellationException) {
-            partFile.delete()
+            runCatching { partFile.delete() }
             throw e
         } catch (e: Throwable) {
-            partFile.delete()
+            runCatching { partFile.delete() }
             emit(ApkDownloadProgress.Failed(sanitizeError(e, "APK download failed")))
         } finally {
             cancelHandle?.dispose()
@@ -440,7 +463,6 @@ class AppUpdateRepository internal constructor(
 
         private const val UPDATES_DIR_NAME = "updates"
         private const val APK_FILE_NAME = "osucompanion_update.apk"
-        private const val APK_PART_FILE_NAME = "osucompanion_update.apk.part"
         private const val LEGACY_APK_FILE_NAME = "osuchat_update.apk"
         private const val LEGACY_APK_PART_FILE_NAME = "osuchat_update.apk.part"
         private const val DOWNLOAD_BUFFER_BYTES = 8 * 1024
@@ -450,6 +472,35 @@ class AppUpdateRepository internal constructor(
             "https://api.github.com/repos/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
         private const val DEFAULT_RELEASE_PAGE_URL =
             "https://github.com/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
+
+        private val ALLOWED_GITHUB_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "api.github.com"
+        )
+
+        internal fun isLocalhostUrl(rawUrl: String): Boolean {
+            val host = rawUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.US) ?: return false
+            return host == "localhost" || host == "127.0.0.1" || host == "::1"
+        }
+
+        internal fun isAllowedUpdateUrl(rawUrl: String, allowLocalhost: Boolean = false): Boolean {
+            val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return false
+            val host = parsed.host.lowercase(Locale.US)
+            if (allowLocalhost && (host == "localhost" || host == "127.0.0.1" || host == "::1")) {
+                return parsed.scheme == "http" || parsed.scheme == "https"
+            }
+            return parsed.scheme == "https" && host in ALLOWED_GITHUB_HOSTS
+        }
+
+        fun buildClientFrom(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
 
         fun buildStandaloneClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

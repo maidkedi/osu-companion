@@ -59,8 +59,6 @@ object MpLobbyParser {
         RegexOption.IGNORE_CASE
     )
 
-    private val TRAILING_BRACKET_REGEX = Regex("""^(.*?)\s+\[([^\]\[]+)\]$""")
-
     private val KNOWN_SLOT_MOD_TOKENS = setOf(
         "none", "nomod", "freemod", "nf", "nofail", "ez", "easy", "td", "touchdevice",
         "hd", "hidden", "hr", "hardrock", "sd", "suddendeath", "dt", "doubletime",
@@ -108,12 +106,12 @@ object MpLobbyParser {
     )
 
     private val TOURNEY_TEAMS_EXACT_REGEX = Regex(
-        """^(?:[^()]+:\s*)?\(\s*(.+?)\s*\)\s+vs\.?\s+\(\s*(.+?)\s*\)\s*$""",
+        """^(?:[^()]+:\s*)?\(([^()]+)\)\s+vs\.?\s+\(([^()]+)\)\s*$""",
         RegexOption.IGNORE_CASE
     )
 
     private val TOURNEY_TEAMS_FALLBACK_REGEX = Regex(
-        """\(\s*([^()]+?)\s*\)\s+vs\.?\s+\(\s*([^()]+?)\s*\)""",
+        """\(([^()]+)\)\s+vs\.?\s+\(([^()]+)\)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -154,10 +152,11 @@ object MpLobbyParser {
         }
         val match = TIMER_ENDS_REGEX.find(trimmed) ?: return null
         val kind = match.groupValues[1]
-        val mins = match.groupValues[2].toIntOrNull() ?: 0
-        val secs = match.groupValues[3].toIntOrNull() ?: 0
-        val total = (mins * 60) + secs
-        if (total <= 0) return MpTimerDirective.Clear
+        val mins = (match.groupValues[2].toLongOrNull() ?: 0L).coerceIn(0L, 60L)
+        val secs = (match.groupValues[3].toLongOrNull() ?: 0L).coerceIn(0L, 3600L)
+        val rawTotal = (mins * 60L) + secs
+        if (rawTotal <= 0L) return MpTimerDirective.Clear
+        val total = rawTotal.coerceIn(1L, 3600L).toInt()
         val isMatchStart = kind.equals("Match starts", ignoreCase = true)
         return MpTimerDirective.Start(
             totalSeconds = total,
@@ -312,6 +311,18 @@ object MpLobbyParser {
     fun buildRemoveRefCommand(usernameOrId: String, userId: Long? = null): String? {
         val target = formatUserTarget(usernameOrId, userId) ?: return null
         return "!mp removeref $target"
+    }
+
+    private fun splitTrailingSlotBracket(rawTail: String): Pair<String, String> {
+        if (!rawTail.endsWith("]")) return rawTail to ""
+        val openIdx = rawTail.lastIndexOf('[')
+        if (openIdx <= 0 || !rawTail[openIdx - 1].isWhitespace()) return rawTail to ""
+        val inner = rawTail.substring(openIdx + 1, rawTail.length - 1).trim()
+        if (inner.isEmpty() || inner.contains('[') || inner.contains(']') || !isValidSlotBracketMeta(inner)) {
+            return rawTail to ""
+        }
+        val prefix = rawTail.substring(0, openIdx).trim()
+        return if (prefix.isNotEmpty()) prefix to inner else rawTail to ""
     }
 
     private fun isValidSlotBracketMeta(inner: String): Boolean {
@@ -483,10 +494,6 @@ object MpLobbyParser {
 
         for (msg in messages) {
             if (!msg.senderName.equals("BanchoBot", ignoreCase = true)) {
-                if (msg.content.trim().equals("!mp close", ignoreCase = true)) {
-                    isClosed = true
-                    isMatchInProgress = false
-                }
                 continue
             }
             val lines = msg.content.lines()
@@ -592,12 +599,7 @@ object MpLobbyParser {
                         val statusRaw = slotMatch.groupValues[2]
                         val uid = slotMatch.groupValues[3].toLongOrNull()
                         val rawTail = slotMatch.groupValues[4].trim()
-                        val bracketMatch = TRAILING_BRACKET_REGEX.find(rawTail)
-                        val (uname, bracketMeta) = if (bracketMatch != null && isValidSlotBracketMeta(bracketMatch.groupValues[2])) {
-                            bracketMatch.groupValues[1].trim() to bracketMatch.groupValues[2].trim()
-                        } else {
-                            rawTail to ""
-                        }
+                        val (uname, bracketMeta) = splitTrailingSlotBracket(rawTail)
 
                         val status = when {
                             isMatchInProgress -> MpSlotStatus.PLAYING

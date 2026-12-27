@@ -23,12 +23,15 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import javax.inject.Named
 import javax.inject.Singleton
 import javax.net.ssl.SSLException
 import kotlin.math.roundToInt
@@ -61,10 +64,10 @@ class ImageUploadRepository internal constructor(
     @Inject
     constructor(
         @ApplicationContext context: Context,
-        @Suppress("UNUSED_PARAMETER") okHttpClient: OkHttpClient
+        @Named("lightweight") okHttpClient: OkHttpClient
     ) : this(
         context = context,
-        okHttpClient = buildStandaloneUploadClient(),
+        okHttpClient = okHttpClient,
         litterboxUrl = LITTERBOX_UPLOAD_URL,
         catboxUrl = CATBOX_UPLOAD_URL,
         uguuUrl = UGUU_UPLOAD_URL,
@@ -115,12 +118,13 @@ class ImageUploadRepository internal constructor(
             val copiedViaStream = runCatching {
                 resolver.openInputStream(uri)?.use { input ->
                     rawTempFile.outputStream().use { out ->
-                        input.copyTo(out)
+                        copyBounded(input, out, MAX_RAW_IMAGE_BYTES)
                     }
                     true
                 } ?: false
             }.onFailure { err ->
                 if (err is CancellationException) throw err
+                if (err is RawImageTooLargeException) throw err
                 streamErr = err
             }.getOrDefault(false)
 
@@ -129,13 +133,14 @@ class ImageUploadRepository internal constructor(
                     resolver.openFileDescriptor(uri, "r")?.use { pfd ->
                         FileInputStream(pfd.fileDescriptor).use { input ->
                             rawTempFile.outputStream().use { out ->
-                                input.copyTo(out)
+                                copyBounded(input, out, MAX_RAW_IMAGE_BYTES)
                             }
                         }
                         true
                     } ?: false
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (err is RawImageTooLargeException) throw err
                     pfdErr = err
                 }
             }
@@ -261,6 +266,24 @@ class ImageUploadRepository internal constructor(
         runCatching { Log.e(TAG, msg, t) }
     }
 
+    private class RawImageTooLargeException : IOException("Selected image exceeds maximum allowed size of 50 MB")
+
+    private fun copyBounded(input: InputStream, output: OutputStream, maxBytes: Long) {
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw RawImageTooLargeException()
+            }
+            if (read > 0) {
+                output.write(buffer, 0, read)
+            }
+        }
+    }
+
     private class UploadHttpException(val code: Int) : IOException("HTTP $code")
     private class UploadInvalidResponseException(message: String) : IOException(message)
 
@@ -310,7 +333,7 @@ class ImageUploadRepository internal constructor(
             .addFormDataPart("fileToUpload", file.name, file.asRequestBody(JPEG_MEDIA_TYPE))
             .build()
         val rawBody = executeRawUploadRequest(litterboxUrl, body)
-        return extractPlainTextUrl(rawBody, allowHttpLocal = true)
+        return extractPlainTextUrl(rawBody, allowHttpLocal = false)
     }
 
     private fun uploadToCatbox(file: File): String {
@@ -320,7 +343,7 @@ class ImageUploadRepository internal constructor(
             .addFormDataPart("fileToUpload", file.name, file.asRequestBody(JPEG_MEDIA_TYPE))
             .build()
         val rawBody = executeRawUploadRequest(catboxUrl, body)
-        return extractPlainTextUrl(rawBody, allowHttpLocal = true)
+        return extractPlainTextUrl(rawBody, allowHttpLocal = false)
     }
 
     private fun uploadToUguu(file: File): String {
@@ -340,10 +363,10 @@ class ImageUploadRepository internal constructor(
                     ?.asString
             }.getOrNull()
             if (!jsonUrl.isNullOrBlank()) {
-                return validateDirectUrl(jsonUrl, allowHttpLocal = true)
+                return validateDirectUrl(jsonUrl, allowHttpLocal = false)
             }
         }
-        return extractPlainTextUrl(rawBody, allowHttpLocal = true)
+        return extractPlainTextUrl(rawBody, allowHttpLocal = false)
     }
 
     private fun uploadToTmpfiles(file: File): String {
@@ -372,7 +395,7 @@ class ImageUploadRepository internal constructor(
             .addFormDataPart("file", file.name, file.asRequestBody(JPEG_MEDIA_TYPE))
             .build()
         val rawBody = executeRawUploadRequest(fallbackUrl, body)
-        return extractPlainTextUrl(rawBody, allowHttpLocal = true)
+        return extractPlainTextUrl(rawBody, allowHttpLocal = false)
     }
 
     private fun executeRawUploadRequest(url: String, body: MultipartBody): String {
@@ -505,6 +528,7 @@ class ImageUploadRepository internal constructor(
         const val PRIMARY_UPLOAD_URL = LITTERBOX_UPLOAD_URL
         const val FALLBACK_UPLOAD_URL = ZERO_X_ZERO_UPLOAD_URL
         private const val MAX_DIMENSION_PX = 1440
+        private const val MAX_RAW_IMAGE_BYTES = 50L * 1024L * 1024L
         private const val JPEG_QUALITY = 80
         val UPLOAD_USER_AGENT: String = "OsuCompanion/${BuildConfig.VERSION_NAME}"
         private val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()

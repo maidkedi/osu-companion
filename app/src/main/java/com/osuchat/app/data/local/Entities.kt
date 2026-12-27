@@ -47,6 +47,10 @@ data class ChannelEntity(
         Index(
             value = ["timestamp"],
             name = "index_messages_timestamp"
+        ),
+        Index(
+            value = ["deliveryStatus"],
+            name = "index_messages_deliveryStatus"
         )
     ]
 )
@@ -294,7 +298,15 @@ data class MappoolSlotEntity(
     val orderIndex: Int
 )
 
-@Entity(tableName = "bookmarked_messages")
+@Entity(
+    tableName = "bookmarked_messages",
+    indices = [
+        Index(
+            value = ["bookmarkedAt", "messageTimestamp"],
+            name = "index_bookmarked_messages_bookmarkedAt_messageTimestamp"
+        )
+    ]
+)
 data class BookmarkedMessageEntity(
     @PrimaryKey
     val messageId: String,
@@ -306,7 +318,15 @@ data class BookmarkedMessageEntity(
     val bookmarkedAt: Long = System.currentTimeMillis()
 )
 
-@Entity(tableName = "friend_score_events")
+@Entity(
+    tableName = "friend_score_events",
+    indices = [
+        Index(
+            value = ["recordedAt", "scoreId"],
+            name = "index_friend_score_events_recordedAt_scoreId"
+        )
+    ]
+)
 data class FriendScoreEventEntity(
     @PrimaryKey
     val scoreId: Long,
@@ -327,7 +347,13 @@ data class FriendScoreEventEntity(
 
 @Entity(
     tableName = "profile_history",
-    primaryKeys = ["dayKey", "mode"]
+    primaryKeys = ["dayKey", "mode"],
+    indices = [
+        Index(
+            value = ["mode", "dayKey"],
+            name = "index_profile_history_mode_dayKey"
+        )
+    ]
 )
 data class ProfileHistoryEntity(
     val dayKey: String,

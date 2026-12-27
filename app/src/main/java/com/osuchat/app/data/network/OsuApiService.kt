@@ -218,6 +218,7 @@ interface OsuApiService {
 
     @GET("api/v2/matches/{match}")
     suspend fun getMatch(
+        @Header("Authorization") authorization: String,
         @Path("match") matchId: Long,
         @Query("before") before: Long? = null,
         @Query("after") after: Long? = null,

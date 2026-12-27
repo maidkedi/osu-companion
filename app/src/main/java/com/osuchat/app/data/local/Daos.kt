@@ -300,6 +300,26 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE deliveryStatus = 'QUEUED' ORDER BY timestamp ASC")
     suspend fun getQueuedMessages(): List<MessageEntity>
 
+    @Query(
+        """
+        DELETE FROM messages
+        WHERE timestamp < :cutoffTimestamp
+          AND deliveryStatus != 'QUEUED'
+          AND id NOT IN (SELECT messageId FROM bookmarked_messages)
+        """
+    )
+    suspend fun pruneOldUnbookmarkedMessages(cutoffTimestamp: Long)
+
+    @Query(
+        """
+        DELETE FROM messages
+        WHERE deliveryStatus != 'QUEUED'
+          AND id NOT IN (SELECT messageId FROM bookmarked_messages)
+          AND id NOT IN (SELECT id FROM messages ORDER BY timestamp DESC LIMIT :maxRows)
+        """
+    )
+    suspend fun pruneExcessUnbookmarkedMessages(maxRows: Int = 50_000)
+
     @Query("DELETE FROM messages")
     suspend fun deleteAll()
 }
@@ -329,6 +349,12 @@ interface BeatmapCacheDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: BeatmapCacheEntity)
+
+    @Query("DELETE FROM beatmap_cache WHERE cachedAt < :cutoffTimestamp")
+    suspend fun pruneOlderThan(cutoffTimestamp: Long)
+
+    @Query("DELETE FROM beatmap_cache WHERE cacheKey NOT IN (SELECT cacheKey FROM beatmap_cache ORDER BY cachedAt DESC LIMIT :maxRows)")
+    suspend fun pruneExcess(maxRows: Int = 500)
 }
 
 @Dao
@@ -344,6 +370,12 @@ interface PlayerProfileCacheDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: PlayerProfileCacheEntity)
+
+    @Query("DELETE FROM player_profile_cache WHERE cachedAt < :cutoffTimestamp")
+    suspend fun pruneOlderThan(cutoffTimestamp: Long)
+
+    @Query("DELETE FROM player_profile_cache WHERE normalizedUsername NOT IN (SELECT normalizedUsername FROM player_profile_cache ORDER BY cachedAt DESC LIMIT :maxRows)")
+    suspend fun pruneExcess(maxRows: Int = 500)
 }
 
 @Dao

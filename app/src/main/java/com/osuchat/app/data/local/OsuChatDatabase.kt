@@ -21,8 +21,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         FriendScoreEventEntity::class,
         ProfileHistoryEntity::class
     ],
-    version = 9,
-    exportSchema = false
+    version = 10,
+    exportSchema = true
 )
 abstract class OsuChatDatabase : RoomDatabase() {
     abstract fun channelDao(): ChannelDao
@@ -39,6 +39,76 @@ abstract class OsuChatDatabase : RoomDatabase() {
     abstract fun profileHistoryDao(): ProfileHistoryDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS tracked_friends (
+                        normalizedUsername TEXT NOT NULL PRIMARY KEY,
+                        userId INTEGER NOT NULL,
+                        username TEXT NOT NULL,
+                        avatarUrl TEXT NOT NULL,
+                        topScoreIdsCsv TEXT NOT NULL,
+                        lastCheckedAt INTEGER NOT NULL,
+                        addedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS saved_beatmaps (
+                        beatmapId INTEGER NOT NULL PRIMARY KEY,
+                        beatmapsetId INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        artist TEXT NOT NULL,
+                        creator TEXT NOT NULL,
+                        version TEXT NOT NULL,
+                        starRating REAL NOT NULL,
+                        bpm REAL NOT NULL,
+                        mode TEXT NOT NULL,
+                        coverUrl TEXT NOT NULL,
+                        previewAudioUrl TEXT NOT NULL,
+                        savedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_channels_isJoined_lastMessageTimestamp` ON `channels` (`isJoined`, `lastMessageTimestamp`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_player_profile_cache_userId` ON `player_profile_cache` (`userId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_saved_beatmaps_savedAt` ON `saved_beatmaps` (`savedAt`)"
+                )
+                db.execSQL(
+                    """
+                    UPDATE messages
+                    SET channelId = 'dm:' || REPLACE(LOWER(TRIM(SUBSTR(TRIM(channelId), 4))), ' ', '_')
+                    WHERE LOWER(TRIM(channelId)) LIKE 'dm\_%' ESCAPE '\'
+                       OR (LOWER(TRIM(channelId)) LIKE 'dm:%' AND channelId != 'dm:' || REPLACE(LOWER(TRIM(SUBSTR(TRIM(channelId), 4))), ' ', '_'))
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE messages
+                    SET channelId = LOWER(TRIM(channelId))
+                    WHERE TRIM(channelId) LIKE '#%' AND channelId != LOWER(TRIM(channelId))
+                    """.trimIndent()
+                )
+            }
+        }
+
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `channels` ADD COLUMN `notificationMode` TEXT")
@@ -207,5 +277,34 @@ abstract class OsuChatDatabase : RoomDatabase() {
                 )
             }
         }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_messages_deliveryStatus` ON `messages` (`deliveryStatus`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_bookmarked_messages_bookmarkedAt_messageTimestamp` ON `bookmarked_messages` (`bookmarkedAt`, `messageTimestamp`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_friend_score_events_recordedAt_scoreId` ON `friend_score_events` (`recordedAt`, `scoreId`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_profile_history_mode_dayKey` ON `profile_history` (`mode`, `dayKey`)"
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+            MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10
+        )
     }
 }

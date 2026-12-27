@@ -13,10 +13,13 @@ import com.osuchat.app.data.network.PublicBeatmapApiService
 import com.osuchat.app.data.preferences.CredentialCipher
 import com.osuchat.app.data.preferences.OAuthTokenData
 import com.osuchat.app.data.preferences.OAuthTokenStore
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -52,7 +55,10 @@ class OsuApiPollerTest {
     private lateinit var nerinyanApi: NerinyanApiService
     private lateinit var poller: OsuApiPoller
 
-    private class InMemoryTokenStore(initial: OAuthTokenData? = null) : OAuthTokenStore {
+    private class InMemoryTokenStore(
+        initial: OAuthTokenData? = null,
+        private val onBeforeUpdate: (suspend () -> Unit)? = null
+    ) : OAuthTokenStore {
         private val ref = AtomicReference(initial)
         val updateCount = AtomicInteger(0)
         val clearCount = AtomicInteger(0)
@@ -64,6 +70,7 @@ class OsuApiPollerTest {
             refreshToken: String,
             expiresAtMillis: Long
         ) {
+            onBeforeUpdate?.invoke()
             updateCount.incrementAndGet()
             ref.set(OAuthTokenData(accessToken, refreshToken, expiresAtMillis))
         }
@@ -375,5 +382,111 @@ class OsuApiPollerTest {
         assertEquals(secret, CredentialCipher.decrypt(enc1, key))
         assertEquals(secret, CredentialCipher.decrypt(enc2, key))
         assertEquals("legacy-plaintext-token", CredentialCipher.decrypt("legacy-plaintext-token", key))
+    }
+
+    @Test
+    fun `rotated refresh token persists even when caller coroutine cancels during token store write`() = runBlocking {
+        val writeStarted = CompletableDeferred<Unit>()
+        val cancellingStore = InMemoryTokenStore(
+            initial = OAuthTokenData(
+                accessToken = "stale-access-1",
+                refreshToken = "stale-refresh-1",
+                expiresAtMillis = System.currentTimeMillis() - 1_000L
+            ),
+            onBeforeUpdate = {
+                writeStarted.complete(Unit)
+                delay(80L)
+            }
+        )
+        val testPoller = OsuApiPoller(
+            authService = authService,
+            apiService = apiService,
+            publicBeatmapApi = publicBeatmapApi,
+            nerinyanApi = nerinyanApi,
+            prefs = cancellingStore,
+            cloudflareChallengeManagerOrNull = null
+        )
+
+        authProxyServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"access_token":"rotated-access-2","refresh_token":"rotated-refresh-2","expires_in":3600}""")
+        )
+
+        val job = launch {
+            testPoller.getValidBearerToken(forceRefresh = true)
+        }
+        writeStarted.await()
+        job.cancel()
+        job.join()
+
+        val persisted = cancellingStore.getOAuthTokens()
+        assertNotNull("Rotated tokens must persist despite caller cancellation", persisted)
+        assertEquals("rotated-access-2", persisted?.accessToken)
+        assertEquals("rotated-refresh-2", persisted?.refreshToken)
+        assertEquals(1, cancellingStore.updateCount.get())
+    }
+
+    @Test
+    fun `429 marks poller rate-limited immediately before inline retry completes`() = runBlocking {
+        val sawRateLimitedDuringRetry = CompletableDeferred<Boolean>()
+        val attempts = AtomicInteger(0)
+        osuServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path == "/api/v2/me") {
+                    return if (attempts.incrementAndGet() == 1) {
+                        MockResponse()
+                            .setResponseCode(429)
+                            .addHeader("Retry-After", "2")
+                    } else {
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"id":9,"username":"rafis"}""")
+                    }
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+
+        val probeJob = launch {
+            delay(150L)
+            sawRateLimitedDuringRetry.complete(poller.isRateLimited())
+        }
+        val me = poller.withBearerRetry { bearer -> apiService.getMe(bearer) }
+        probeJob.join()
+
+        assertEquals("rafis", me.username)
+        assertTrue("Expected poller.isRateLimited() == true during 429 backoff", sawRateLimitedDuringRetry.await())
+    }
+
+    @Test
+    fun `coalesceGet keeps in-flight request shared when first caller cancels`() = runBlocking {
+        val executions = AtomicInteger(0)
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+
+        val firstCaller = launch {
+            poller.coalesceGet<String>("shared_key", minIntervalMs = 0L) {
+                executions.incrementAndGet()
+                started.complete(Unit)
+                gate.await()
+                "result-ok"
+            }
+        }
+        started.await()
+        firstCaller.cancel()
+        firstCaller.join()
+
+        val secondCaller = async {
+            poller.coalesceGet("shared_key", minIntervalMs = 0L) {
+                executions.incrementAndGet()
+                "should-not-run"
+            }
+        }
+        delay(50L)
+        gate.complete(Unit)
+
+        assertEquals("result-ok", secondCaller.await())
+        assertEquals("In-flight request should execute once despite first caller cancel", 1, executions.get())
     }
 }

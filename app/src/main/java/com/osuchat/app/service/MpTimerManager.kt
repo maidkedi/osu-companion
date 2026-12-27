@@ -1,5 +1,6 @@
 package com.osuchat.app.service
 
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,10 +57,21 @@ class MpTimerManager @Inject constructor(
     }
 
     fun updateAppInForeground(inForeground: Boolean) {
+        val wasForeground = isAppInForeground
         isAppInForeground = inForeground
         val currentCh = activeChannelId
         if (inForeground && currentCh != null && currentCh.startsWith("#mp_")) {
             notificationManager.cancelMpTimerNotifications(currentCh)
+        }
+        if (inForeground && !wasForeground) {
+            synchronized(stateLock) {
+                if (_activeTimers.value.isNotEmpty()) {
+                    // Restart ticker immediately so UI sees 1s countdown cadence upon returning to foreground.
+                    tickerJob?.cancel()
+                    tickerJob = null
+                    ensureTickerRunningLocked()
+                }
+            }
         }
     }
 
@@ -73,7 +85,7 @@ class MpTimerManager @Inject constructor(
         val normChannel = channelId.trim().lowercase(Locale.ROOT)
         if (!normChannel.startsWith("#mp_") || totalSeconds <= 0) return
 
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val endTime = now + (totalSeconds * 1000L)
         val cleanRoomName = roomName.trim().ifEmpty { normChannel }
         val cleanLabel = label.trim().ifEmpty { if (isMatchStart) "Match Starts" else "Countdown" }
@@ -131,15 +143,39 @@ class MpTimerManager @Inject constructor(
         if (tickerJob?.isActive == true) return
         tickerJob = scope.launch {
             while (isActive) {
-                delay(1000L)
+                val sleepMs = computeNextDelayMillis()
+                if (sleepMs <= 0L) break
+                delay(sleepMs)
                 val shouldContinue = tickTimers()
                 if (!shouldContinue) break
             }
         }
     }
 
+    private fun computeNextDelayMillis(): Long {
+        val current = synchronized(stateLock) { _activeTimers.value }
+        if (current.isEmpty()) return 0L
+        if (isAppInForeground) return 1_000L
+
+        val now = SystemClock.elapsedRealtime()
+        var minDelayMs = Long.MAX_VALUE
+        for (timer in current.values) {
+            val remainingMs = timer.endTimeMillis - now
+            val nextWakeMs = when {
+                remainingMs <= 0L -> 50L
+                !timer.warned15s && timer.totalSeconds >= 30 && remainingMs > 15_000L ->
+                    remainingMs - 15_000L
+                else -> remainingMs
+            }
+            if (nextWakeMs < minDelayMs) {
+                minDelayMs = nextWakeMs
+            }
+        }
+        return minDelayMs.coerceIn(250L, 60_000L)
+    }
+
     private fun tickTimers(): Boolean {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val notificationsToFire = mutableListOf<Triple<ActiveMpTimer, String, Boolean>>()
 
         val hasRemaining = synchronized(stateLock) {

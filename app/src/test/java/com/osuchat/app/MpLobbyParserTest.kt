@@ -421,4 +421,11 @@ class MpLobbyParserTest {
         assertTrue(summary.contains("Team Blue Bans: DT1"))
         assertTrue(summary.contains("1. [Red Pick] NM1 (Song - Map [Diff]) — Team Red wins (1,452,100 vs 1,210,400)"))
     }
+
+    @Test
+    fun parseBanchoBotTimerDirective_clampsHugeValuesWithoutIntOverflow() {
+        val directive = MpLobbyParser.parseBanchoBotTimerDirective("Countdown ends in 999999999 minutes and 30 seconds")
+        assertTrue(directive is MpLobbyParser.MpTimerDirective.Start)
+        assertEquals(3600, (directive as MpLobbyParser.MpTimerDirective.Start).totalSeconds)
+    }
 }

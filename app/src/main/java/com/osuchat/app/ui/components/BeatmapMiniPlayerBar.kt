@@ -7,15 +7,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -38,9 +38,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,11 +76,6 @@ fun BeatmapMiniPlayerBar(
         "https://assets.ppy.sh/beatmaps/${track.beatmapsetId}/covers/list.jpg"
     }
     val surfaces = LocalOsuSurfaces.current
-    val animatedProgress by animateFloatAsState(
-        targetValue = audioState.progress.coerceIn(0f, 1f),
-        animationSpec = OsuMotion.floatSpec(),
-        label = "miniPlayerProgress"
-    )
     val bookmarkTint by animateColorAsState(
         targetValue = if (isBookmarked) {
             MaterialTheme.colorScheme.primary
@@ -89,7 +87,7 @@ fun BeatmapMiniPlayerBar(
     )
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = surfaces.surfaceHigh,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier.fillMaxWidth()
@@ -97,33 +95,21 @@ fun BeatmapMiniPlayerBar(
         Column(modifier = Modifier.fillMaxWidth()) {
             OsuHairlineDivider()
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            ) {
-                if (animatedProgress > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedProgress)
-                            .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.primary)
-                    )
-                }
-            }
+            MiniPlayerProgressBar(progress = audioState.progress)
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm),
+                    .padding(horizontal = OsuSpacing.sm, vertical = OsuSpacing.sm),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val trackInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(OsuRadius.md))
-                        .clickable { onOpenTrackStats(track) }
+                        .osuPressScale(interactionSource = trackInteraction)
+                        .clickable(interactionSource = trackInteraction, indication = LocalIndication.current) { onOpenTrackStats(track) }
                         .padding(end = OsuSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -145,6 +131,7 @@ fun BeatmapMiniPlayerBar(
                             text = track.title.ifBlank { "Beatmap #${track.beatmapsetId}" },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
+                            color = surfaces.textPrimary,
                             maxLines = 1,
                             modifier = Modifier.basicMarquee()
                         )
@@ -164,7 +151,7 @@ fun BeatmapMiniPlayerBar(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        val stats = buildList {
+                        val statsItems = buildList {
                             if (track.starRating > 0.0) {
                                 add(String.format(Locale.US, "%.2f★", track.starRating))
                             }
@@ -174,15 +161,23 @@ fun BeatmapMiniPlayerBar(
                             if (audioState.queueSize > 1 && audioState.queueIndex >= 0) {
                                 add("${audioState.queueIndex + 1}/${audioState.queueSize}")
                             }
-                        }.joinToString(" · ")
-                        if (stats.isNotBlank()) {
-                            Text(
-                                text = stats,
-                                style = MaterialTheme.typography.labelSmall.tnum(),
-                                color = surfaces.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        }
+                        if (statsItems.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                statsItems.forEach { statText ->
+                                    Text(
+                                        text = statText,
+                                        style = MaterialTheme.typography.labelSmall.tnum(),
+                                        color = surfaces.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -194,7 +189,7 @@ fun BeatmapMiniPlayerBar(
                     IconButton(
                         onClick = onPrevious,
                         enabled = audioState.hasPrevious || audioState.queueSize > 0,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SkipPrevious,
@@ -205,7 +200,7 @@ fun BeatmapMiniPlayerBar(
 
                     IconButton(
                         onClick = onTogglePlayPause,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         if (audioState.isPreparing) {
                             CircularProgressIndicator(
@@ -234,7 +229,7 @@ fun BeatmapMiniPlayerBar(
                     IconButton(
                         onClick = onNext,
                         enabled = audioState.hasNext,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SkipNext,
@@ -246,7 +241,7 @@ fun BeatmapMiniPlayerBar(
                     IconButton(
                         onClick = { onToggleBookmark(track) },
                         enabled = track.beatmapId > 0L,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
                             imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
@@ -258,7 +253,7 @@ fun BeatmapMiniPlayerBar(
 
                     IconButton(
                         onClick = onClose,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(44.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -271,4 +266,30 @@ fun BeatmapMiniPlayerBar(
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(progress: Float) {
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val fillColor = MaterialTheme.colorScheme.primary
+    val animatedProgress = animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = OsuMotion.floatSpec(),
+        label = "miniPlayerProgress"
+    )
+    Spacer(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.dp)
+            .drawBehind {
+                drawRect(color = trackColor)
+                val fraction = animatedProgress.value.coerceIn(0f, 1f)
+                if (fraction > 0f) {
+                    drawRect(
+                        color = fillColor,
+                        size = Size(width = size.width * fraction, height = size.height)
+                    )
+                }
+            }
+    )
 }

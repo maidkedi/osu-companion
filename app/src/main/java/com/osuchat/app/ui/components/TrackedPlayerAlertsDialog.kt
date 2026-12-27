@@ -1,6 +1,7 @@
 package com.osuchat.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -175,7 +176,7 @@ fun TrackedPlayerAlertsDialog(
             Column(modifier = Modifier.fillMaxWidth()) {
                 OsuSheetTopBar(
                     title = if (isAlreadyTracked) "Tracked player alerts" else "Track player",
-                    subtitle = "$username · ${TrackedPlayerAlertEngine.formatModeDisplay(mode)}",
+                    subtitle = "$username (${TrackedPlayerAlertEngine.formatModeDisplay(mode)})",
                     onClose = onDismiss
                 )
 
@@ -184,6 +185,7 @@ fun TrackedPlayerAlertsDialog(
                         .fillMaxWidth()
                         .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
+                        .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut))
                         .padding(OsuSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
                 ) {

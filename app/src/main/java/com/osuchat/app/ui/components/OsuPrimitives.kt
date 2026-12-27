@@ -1,7 +1,11 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,16 +36,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.osuchat.app.ui.theme.LocalOsuSurfaces
 import com.osuchat.app.ui.theme.OsuMotion
@@ -55,6 +63,35 @@ enum class OsuBannerTone {
     ERROR,
     WARNING,
     INFO
+}
+
+/**
+ * Tactile press feedback for cards/buttons: subtle spring-driven scale on press, zero layout shift.
+ */
+@Composable
+fun Modifier.osuPressScale(
+    pressedScale: Float = 0.97f,
+    interactionSource: MutableInteractionSource = remember { MutableInteractionSource() }
+): Modifier = this.then(animatedPressScaleModifier(pressedScale, interactionSource))
+
+@Composable
+private fun animatedPressScaleModifier(
+    pressedScale: Float,
+    interactionSource: MutableInteractionSource
+): Modifier {
+    val pressed = interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed.value) pressedScale else 1f,
+        animationSpec = spring(
+            dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+            stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+        ),
+        label = "osuPressScale"
+    )
+    return Modifier.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
 }
 
 @Composable
@@ -118,23 +155,25 @@ fun OsuGroupedContainer(
     modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
     borderColor: Color = MaterialTheme.colorScheme.outlineVariant,
-    shape: Shape = RoundedCornerShape(OsuRadius.lg),
+    shape: Shape = RoundedCornerShape(16.dp),
+    // Default 0.dp: existing callers pad their own child rows; opt-in padding avoids double padding.
+    contentPadding: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = containerColor,
-        border = osuHairlineBorder(borderColor),
+        border = null,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
     ) {
-        Column(content = content)
+        Column(modifier = Modifier.padding(contentPadding), content = content)
     }
 }
 
 /**
- * Signature osu!lazer detail: crisp 3.dp vertical left accent bar paired with a stepped tonal fill.
+ * Tonal surface container with subtle animated highlight state (no colored left accent bar).
  */
 @Composable
 fun OsuAccentBarContainer(
@@ -148,14 +187,18 @@ fun OsuAccentBarContainer(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val animatedFill by animateColorAsState(
-        targetValue = containerColor,
+        targetValue = if (showAccentBar) {
+            MaterialTheme.colorScheme.surfaceContainer
+        } else {
+            containerColor
+        },
         animationSpec = OsuMotion.colorSpec(),
-        label = "accentBarFill"
+        label = "accentContainerFill"
     )
-    val animatedBar by animateColorAsState(
-        targetValue = if (showAccentBar) accentColor else Color.Transparent,
+    val animatedBorder by animateColorAsState(
+        targetValue = if (showAccentBar) accentColor.copy(alpha = 0.28f) else borderColor,
         animationSpec = OsuMotion.colorSpec(),
-        label = "accentBarColor"
+        label = "accentContainerBorder"
     )
     Surface(
         modifier = modifier
@@ -164,28 +207,14 @@ fun OsuAccentBarContainer(
             .let { base -> if (onClick != null) base.clickable(onClick = onClick) else base },
         shape = shape,
         color = animatedFill,
-        border = osuHairlineBorder(borderColor),
+        border = osuHairlineBorder(animatedBorder),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min)
-        ) {
-            if (showAccentBar) {
-                Box(
-                    modifier = Modifier
-                        .width(OsuRadius.accentBar)
-                        .fillMaxHeight()
-                        .background(animatedBar)
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                content = content
-            )
-        }
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            content = content
+        )
     }
 }
 
@@ -199,9 +228,9 @@ fun OsuFilterChip(
     isNumeric: Boolean = false
 ) {
     val surfaces = LocalOsuSurfaces.current
-    val shape = RoundedCornerShape(OsuRadius.md)
+    val shape = OsuRadius.PillShape
     val bgColor by animateColorAsState(
-        targetValue = if (selected) surfaces.accentSubtle else MaterialTheme.colorScheme.surfaceContainerLow,
+        targetValue = if (selected) surfaces.accentSubtle else surfaces.surfaceHigh,
         animationSpec = OsuMotion.colorSpec(),
         label = "chipBg"
     )
@@ -210,26 +239,16 @@ fun OsuFilterChip(
         animationSpec = OsuMotion.colorSpec(),
         label = "chipText"
     )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
-        } else {
-            MaterialTheme.colorScheme.outlineVariant
-        },
-        animationSpec = OsuMotion.colorSpec(),
-        label = "chipBorder"
-    )
     val baseStyle = MaterialTheme.typography.labelLarge
     val textStyle = if (isNumeric) baseStyle.tnum() else baseStyle
 
     Row(
         modifier = modifier
-            .height(32.dp)
+            .height(38.dp)
             .clip(shape)
             .background(bgColor)
-            .border(OsuRadius.hairline, borderColor, shape)
             .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = OsuSpacing.md),
+            .padding(horizontal = OsuSpacing.lg),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OsuSpacing.xs)
     ) {
@@ -244,7 +263,7 @@ fun OsuFilterChip(
         Text(
             text = label,
             style = textStyle,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = FontWeight.Medium,
             color = textColor,
             maxLines = 1,
             softWrap = false
@@ -262,12 +281,12 @@ fun <T> OsuSegmentedBar(
     isNumeric: Boolean = false
 ) {
     val surfaces = LocalOsuSurfaces.current
-    val outerShape = RoundedCornerShape(OsuRadius.md)
-    val innerShape = RoundedCornerShape(OsuRadius.xs)
+    val outerShape = OsuRadius.PillShape
+    val innerShape = OsuRadius.PillShape
     Surface(
         shape = outerShape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = osuHairlineBorder(),
+        color = surfaces.surfaceHigh,
+        border = null,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         modifier = modifier.fillMaxWidth()
@@ -310,7 +329,7 @@ fun <T> OsuSegmentedBar(
                     Text(
                         text = labelProvider(item),
                         style = labelStyle,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = FontWeight.Medium,
                         color = fgColor,
                         maxLines = 1,
                         softWrap = false,
@@ -552,13 +571,13 @@ fun OsuInlineBanner(
             if (onDismiss != null) {
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier.size(44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Dismiss",
                         tint = contentColor,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -607,7 +626,7 @@ fun OsuSheetTopBar(
                 )
             }
             if (onClose != null) {
-                IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Close",

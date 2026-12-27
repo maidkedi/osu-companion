@@ -108,3 +108,26 @@ Complete engineering overview and changelog for **osu! Companion** (`com.osuchat
 - **Built APKs:**
   - Debug: `app/build/outputs/apk/debug/app-debug.apk` (`22,845,669` bytes / `21.79` MiB)
   - Release (R8): `app/build/outputs/apk/release/app-release.apk` (`3,324,229` bytes / `3.17` MiB)
+
+---
+
+## 6. v1.0.5 Release Notes
+
+### PP Calculator (July 2026 osu! Rework)
+- Upgraded the bundled `rosu-pp` WebAssembly engine to the **July 2026 osu! PP rework** (`rosu-pp` 4.0.1 / `rosu-pp-202607`, MIT-licensed), shrinking the Wasm payload from `802 KB` to `363 KB` and adding `isConvert` accuracy for converted beatmaps.
+- Moved `.osu` payload transfer off Main-thread `evaluateJavascript` to same-origin `shouldInterceptRequest` streaming with a byte-capped `LruCache` and generation-guarded WebView lifecycle.
+
+### Chat & UI Overhaul
+- **osu! lazer Editorial Redesign:** Refined dark obsidian & light tonal surface hierarchy, borderless `16.dp` cards, bold tabular (`tnum`) PP/rank/accuracy metrics, snappy spring tab & panel transitions, tactile press scale feedback, and cleaner settings/screens with unnecessary sublabels removed.
+- **Clickable Blue Hyperlinks:** `http://` and `https://` URLs in chat messages now render as underlined blue links that open safely in the browser without disrupting long-press/reply gestures.
+- **osu! Screenshot Embeds:** In-game screenshot links (`https://osu.ppy.sh/ss/...`) now render inline with full-screen preview just like direct image links.
+- **Chat Flicker Fix:** Eliminated row and wallpaper blur flicker when new messages arrive or when opening/closing the keyboard.
+- **Light Theme & Accessibility:** Added Light Theme palettes for built-in chat wallpaper presets 1–5, improved WCAG AA muted text contrast, and bumped interactive icon touch targets to `44.dp`.
+- **Support Contact:** Added Discord support contact banner (`@maidkedi`) at the top of Settings.
+
+### Performance, Battery & Reliability
+- **Compose Recomposition:** Split 150ms audio playback & `.osz` download state out of `HomeUiState`/`ChatUiState`, isolated the chat composer from the message list, and switched chat rendering to `itemsIndexed` with precomputed row models.
+- **Data & Session Safety:** Exported Room schemas (`v9` & `v10`), removed destructive migration fallback, added additive v10 DB indices and periodic pruning, persisted OAuth CSRF `state` across process death, wrapped rotated refresh token writes in `NonCancellable`, and prevented transient AndroidKeyStore errors from wiping credentials or logging users out.
+- **Bancho IRC & osu! API Health:** Eliminated 429 retry amplification, unified IRC join locks and added reconnect jitter + network-switch debounce, bounded long-lived in-memory caches, and hardened the Cloudflare OAuth Worker (`Retry-After` forwarding, 16 KB body limit, 15s timeout).
+- **Android 14/15 & Battery:** Fixed `ChatConnectionService` foreground timeout lockout, eliminated duplicate widget polling and unnecessary avatar re-downloads, deferred cold-start Main-thread work, and fixed `TrackedPlayerAlertWorker` foreground overlap.
+- **Verification:** `173/173` unit tests passing, `assembleRelease` (R8 + `lintVitalRelease`) clean.

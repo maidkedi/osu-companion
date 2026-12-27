@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.util.Log
 import android.util.LruCache
 import android.webkit.JavascriptInterface
@@ -21,6 +20,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,6 +66,7 @@ class RosuPpEngine @Inject constructor(
         private const val VIRTUAL_HOST = "rosu-pp.local"
         private const val BRIDGE_URL = "https://$VIRTUAL_HOST/bridge.html"
         private const val OSU_CACHE_DIR = "osu_cache"
+        private const val MAX_MEMORY_CACHE_BYTES = 6 * 1024 * 1024
         private const val MAX_DISK_CACHE_BYTES = 50L * 1024L * 1024L
         private const val MAX_OSU_FILE_BYTES = 16L * 1024L * 1024L
         private const val BRIDGE_TIMEOUT_MS = 5_000L
@@ -199,6 +200,46 @@ class RosuPpEngine @Inject constructor(
             return "window.calculateRosu($requestId, $escapedOsu, $escapedMode, $safeBitmask, $safeAcc, $safeMisses, $safeCombo, $safeRate, $isLazer);"
         }
 
+        internal fun buildFetchCalculateScript(
+            requestId: Long,
+            modeArg: String,
+            modsArg: String,
+            accuracyPercent: Double,
+            nMisses: Int = 0,
+            combo: Int? = null,
+            clockRate: Double? = null,
+            isLazer: Boolean = false
+        ): String {
+            require(requestId >= 0L) { "Invalid requestId" }
+            val safeAcc = if (accuracyPercent.isFinite()) accuracyPercent.coerceIn(0.0, 100.0) else 100.0
+            val safeMisses = nMisses.coerceAtLeast(0)
+            val safeCombo = combo?.takeIf { it > 0 }?.toString() ?: "null"
+            val safeRate = sanitizeClockRate(clockRate)?.toString() ?: "null"
+            val escapedMode = escapeJsStringLiteral(modeArg)
+            val escapedMods = escapeJsStringLiteral(modsArg)
+            return "window.calculateRosuFromUrl($requestId, $escapedMode, $escapedMods, $safeAcc, $safeMisses, $safeCombo, $safeRate, $isLazer);"
+        }
+
+        internal fun buildFetchCalculateScript(
+            requestId: Long,
+            modeArg: String,
+            modBitmask: Int,
+            accuracyPercent: Double,
+            nMisses: Int = 0,
+            combo: Int? = null,
+            clockRate: Double? = null,
+            isLazer: Boolean = false
+        ): String {
+            require(requestId >= 0L) { "Invalid requestId" }
+            val safeAcc = if (accuracyPercent.isFinite()) accuracyPercent.coerceIn(0.0, 100.0) else 100.0
+            val safeBitmask = sanitizeModBitmask(modBitmask)
+            val safeMisses = nMisses.coerceAtLeast(0)
+            val safeCombo = combo?.takeIf { it > 0 }?.toString() ?: "null"
+            val safeRate = sanitizeClockRate(clockRate)?.toString() ?: "null"
+            val escapedMode = escapeJsStringLiteral(modeArg)
+            return "window.calculateRosuFromUrl($requestId, $escapedMode, $safeBitmask, $safeAcc, $safeMisses, $safeCombo, $safeRate, $isLazer);"
+        }
+
         internal fun evictDiskCacheLocked(
             cacheDir: File,
             maxBytes: Long = MAX_DISK_CACHE_BYTES,
@@ -242,7 +283,10 @@ class RosuPpEngine @Inject constructor(
     private val calculationMutex = Mutex()
     private val diskCacheLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val memoryCache = LruCache<Long, String>(8)
+    private val memoryCache = object : LruCache<Long, String>(MAX_MEMORY_CACHE_BYTES) {
+        override fun sizeOf(key: Long, value: String): Int = (value.length * 2).coerceAtLeast(1)
+    }
+    private val pendingOsuPayloads = ConcurrentHashMap<Long, ByteArray>()
     private val inFlightOsuDownloads = ConcurrentHashMap<Long, CompletableDeferred<String?>>()
     private val failedDownloadUntilMs = ConcurrentHashMap<Long, Long>()
     private val requestSeq = AtomicLong(0L)
@@ -358,10 +402,9 @@ class RosuPpEngine @Inject constructor(
     ): RawRosuResult? {
         if (beatmapId <= 0L) return null
         val modsArg = sanitizeModsForJs(mods)
-        return executeRosuCalculation(beatmapId) { reqId, osuBase64 ->
-            buildCalculateScript(
+        return executeRosuCalculation(beatmapId) { reqId ->
+            buildFetchCalculateScript(
                 requestId = reqId,
-                osuBase64 = osuBase64,
                 modeArg = normalizeMode(mode),
                 modsArg = modsArg,
                 accuracyPercent = accuracyPercent,
@@ -384,10 +427,9 @@ class RosuPpEngine @Inject constructor(
         isLazer: Boolean = false
     ): RawRosuResult? {
         if (beatmapId <= 0L) return null
-        return executeRosuCalculation(beatmapId) { reqId, osuBase64 ->
-            buildCalculateScript(
+        return executeRosuCalculation(beatmapId) { reqId ->
+            buildFetchCalculateScript(
                 requestId = reqId,
-                osuBase64 = osuBase64,
                 modeArg = normalizeMode(mode),
                 modBitmask = modsBitmask,
                 accuracyPercent = accuracyPercent,
@@ -401,30 +443,30 @@ class RosuPpEngine @Inject constructor(
 
     private suspend fun executeRosuCalculation(
         beatmapId: Long,
-        scriptBuilder: (reqId: Long, osuBase64: String) -> String
+        scriptBuilder: (reqId: Long) -> String
     ): RawRosuResult? {
         return try {
             val osuContent = getOrDownloadOsu(beatmapId) ?: return null
-            val osuBase64 = withContext(Dispatchers.Default) {
-                Base64.encodeToString(osuContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            val osuBytes = withContext(Dispatchers.Default) {
+                osuContent.toByteArray(Charsets.UTF_8)
             }
-            if (!BASE64_PATTERN.matches(osuBase64)) return null
+            if (osuBytes.isEmpty()) return null
 
             val rawJson = calculationMutex.withLock {
                 var resolvedJson: String? = null
                 for (attempt in 0..MAX_RENDER_CRASH_RETRIES) {
                     if (!ensureBridgeReady()) {
-                        if (attempt < MAX_RENDER_CRASH_RETRIES) continue
                         break
                     }
                     val reqId = requestSeq.incrementAndGet()
                     val deferred = CompletableDeferred<String>()
                     pendingRequestId = reqId
                     pendingResultDeferred = deferred
+                    pendingOsuPayloads[reqId] = osuBytes
                     var retryAfterCrash = false
 
                     val attemptJson = try {
-                        val script = scriptBuilder(reqId, osuBase64)
+                        val script = scriptBuilder(reqId)
                         withContext(Dispatchers.Main) {
                             val view = webView
                             if (view == null || !isBridgeReady) {
@@ -442,6 +484,9 @@ class RosuPpEngine @Inject constructor(
                             withContext(Dispatchers.Main) { destroyWebViewOnMain() }
                         }
                         awaited
+                    } catch (ce: CancellationException) {
+                        withContext(NonCancellable + Dispatchers.Main) { destroyWebViewOnMain() }
+                        throw ce
                     } catch (_: WebViewRenderProcessGoneException) {
                         Log.w(
                             TAG,
@@ -451,6 +496,7 @@ class RosuPpEngine @Inject constructor(
                         retryAfterCrash = attempt < MAX_RENDER_CRASH_RETRIES
                         null
                     } finally {
+                        pendingOsuPayloads.remove(reqId)
                         if (pendingRequestId == reqId) {
                             pendingResultDeferred = null
                             pendingRequestId = -1L
@@ -481,23 +527,28 @@ class RosuPpEngine @Inject constructor(
      */
     fun destroy() {
         isBridgeReady = false
-        bridgeGeneration.incrementAndGet()
+        val targetGen = bridgeGeneration.incrementAndGet()
         bridgeReadyDeferred?.complete(false)
         bridgeReadyDeferred = null
         pendingResultDeferred?.cancel(CancellationException("RosuPpEngine destroyed"))
         pendingResultDeferred = null
         pendingRequestId = -1L
+        pendingOsuPayloads.clear()
+        memoryCache.evictAll()
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            destroyWebViewOnMain()
+            destroyWebViewOnMain(expectedGen = targetGen)
         } else {
-            mainHandler.post { destroyWebViewOnMain() }
+            mainHandler.post { destroyWebViewOnMain(expectedGen = targetGen) }
         }
     }
 
-    private fun destroyWebViewOnMain() {
+    private fun destroyWebViewOnMain(expectedGen: Long? = null) {
+        if (expectedGen != null && bridgeGeneration.get() != expectedGen) return
         isBridgeReady = false
-        bridgeGeneration.incrementAndGet()
+        if (expectedGen == null) {
+            bridgeGeneration.incrementAndGet()
+        }
         val current = webView ?: return
         webView = null
         runCatching {
@@ -527,6 +578,11 @@ class RosuPpEngine @Inject constructor(
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     addJavascriptInterface(RosuJsBridge(instanceGen), "AndroidRosuBridge")
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean = true
+
                         override fun shouldInterceptRequest(
                             view: WebView?,
                             request: WebResourceRequest?
@@ -541,6 +597,30 @@ class RosuPpEngine @Inject constructor(
                                     emptyMap(),
                                     ByteArrayInputStream(ByteArray(0))
                                 )
+                            }
+                            val segments = url.pathSegments.orEmpty()
+                            if (segments.size == 2 && segments[0] == "osu") {
+                                val reqId = segments[1].toLongOrNull()
+                                val payload = reqId?.let { pendingOsuPayloads[it] }
+                                return if (payload != null) {
+                                    WebResourceResponse(
+                                        "application/octet-stream",
+                                        null,
+                                        200,
+                                        "OK",
+                                        emptyMap(),
+                                        ByteArrayInputStream(payload)
+                                    )
+                                } else {
+                                    WebResourceResponse(
+                                        "text/plain",
+                                        "utf-8",
+                                        404,
+                                        "Not Found",
+                                        emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0))
+                                    )
+                                }
                             }
                             val assetName = url.lastPathSegment ?: return null
                             return openAssetResponse(assetName)
@@ -649,7 +729,7 @@ class RosuPpEngine @Inject constructor(
                 encoding,
                 200,
                 "OK",
-                mapOf("Access-Control-Allow-Origin" to "*"),
+                emptyMap(),
                 stream
             )
         } catch (e: IOException) {
@@ -669,12 +749,18 @@ class RosuPpEngine @Inject constructor(
         if (beatmapId <= 0L) return null
         memoryCache.get(beatmapId)?.let { return it }
 
-        val cacheDir = File(context.filesDir, OSU_CACHE_DIR)
+        val cacheDir = File(context.cacheDir, OSU_CACHE_DIR)
         val cachedFile = File(cacheDir, "$beatmapId.osu")
         val diskText = withContext(Dispatchers.IO) {
             synchronized(diskCacheLock) {
                 if (!diskCachePrunedOnce) {
                     evictDiskCacheLocked(cacheDir, MAX_DISK_CACHE_BYTES)
+                    runCatching {
+                        val legacyDir = File(context.filesDir, OSU_CACHE_DIR)
+                        if (legacyDir.exists() && legacyDir.isDirectory) {
+                            legacyDir.deleteRecursively()
+                        }
+                    }
                     diskCachePrunedOnce = true
                 }
                 if (!cachedFile.exists() || !cachedFile.isFile) return@synchronized null

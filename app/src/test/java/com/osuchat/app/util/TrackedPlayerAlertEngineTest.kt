@@ -211,7 +211,7 @@ class TrackedPlayerAlertEngineTest {
                         beatmapVersion = "Four Dimensions",
                         mods = listOf("HD", "HR"),
                         pp = 742.4,
-                        accuracy = 0.9892
+                        accuracy = 98.92
                     )
                 )
             )
@@ -219,6 +219,26 @@ class TrackedPlayerAlertEngineTest {
         assertEquals("Cookiezi set a new #14 top play", pTitle)
         assertEquals("xi - Freedom Dive [Four Dimensions] +HDHR · 742 pp · 98.92%", pBody)
         assertFalse(pTitle.contains("!"))
+
+        val (_, lowAccBody) = TrackedPlayerAlertEngine.formatTopPlaysNotification(
+            username = "Cookiezi",
+            newPlays = listOf(
+                NewTopPlayMatch(
+                    rankPosition = 99,
+                    candidate = TopPlayCandidate(
+                        scoreId = 2L,
+                        beatmapTitle = "Test Map",
+                        pp = 12.0,
+                        accuracy = 0.85
+                    )
+                )
+            )
+        )
+        assertEquals("Test Map · 12 pp · 0.85%", lowAccBody)
+        assertEquals(
+            java.time.Instant.parse("2026-05-01T10:30:00Z").toEpochMilli(),
+            TrackedPlayerAlertEngine.parseIsoEpochMs("2026-05-01T10:30:00+00:00")
+        )
 
         val (multiTitle, multiBody) = TrackedPlayerAlertEngine.formatTopPlaysNotification(
             username = "Cookiezi",

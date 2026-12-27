@@ -37,6 +37,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -47,7 +49,29 @@ class BackupRestoreRepository @Inject constructor(
     private val prefs: UserPreferencesDataStore,
     private val gson: Gson
 ) {
+    companion object {
+        private const val MAX_BACKUP_BYTES = 10L * 1024L * 1024L
+    }
+
     private val prettyGson: Gson = gson.newBuilder().setPrettyPrinting().create()
+
+    private fun readBoundedUtf8(input: InputStream, maxBytes: Long): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException("Backup file exceeds maximum allowed size of 10 MB.")
+            }
+            if (read > 0) {
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
 
     suspend fun exportBackupToUri(context: Context, uri: Uri): Result<BackupSummary> =
         withContext(Dispatchers.IO) {
@@ -197,8 +221,7 @@ class BackupRestoreRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             try {
                 val rawJson = context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader(Charsets.UTF_8)
-                    ?.use { it.readText() }
+                    ?.use { readBoundedUtf8(it, MAX_BACKUP_BYTES) }
                     ?: error("Unable to read selected backup file.")
 
                 if (rawJson.isBlank()) {
@@ -221,6 +244,12 @@ class BackupRestoreRepository @Inject constructor(
                 if (parsedDto.schemaVersion < 1) {
                     error("Unsupported backup schemaVersion: ${parsedDto.schemaVersion}")
                 }
+                if (parsedDto.schemaVersion > OsuChatBackupDto.CURRENT_SCHEMA_VERSION) {
+                    error(
+                        "Backup schemaVersion ${parsedDto.schemaVersion} is newer than supported version " +
+                            "${OsuChatBackupDto.CURRENT_SCHEMA_VERSION}. Please update osu! Companion."
+                    )
+                }
 
                 val sanitized = sanitizeDto(parsedDto)
                 Result.success(ParsedBackup(dto = sanitized, summary = sanitized.toSummary()))
@@ -237,6 +266,12 @@ class BackupRestoreRepository @Inject constructor(
                 val dto = sanitizeDto(parsed.dto)
                 if (dto.schemaVersion < 1) {
                     error("Unsupported backup schemaVersion: ${dto.schemaVersion}")
+                }
+                if (dto.schemaVersion > OsuChatBackupDto.CURRENT_SCHEMA_VERSION) {
+                    error(
+                        "Backup schemaVersion ${dto.schemaVersion} is newer than supported version " +
+                            "${OsuChatBackupDto.CURRENT_SCHEMA_VERSION}. Please update osu! Companion."
+                    )
                 }
 
                 database.withTransaction {

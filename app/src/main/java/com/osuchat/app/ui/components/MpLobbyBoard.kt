@@ -1,6 +1,8 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -191,12 +193,6 @@ fun MpLobbyBoard(
             ).mpTimerManager()
         }.getOrNull()
     }
-    val activeTimers by timerManager?.activeTimers?.collectAsStateWithLifecycle(initialValue = emptyMap())
-        ?: remember { mutableStateOf(emptyMap()) }
-    val activeTimer = remember(activeTimers, lobby.channelId) {
-        val key = lobby.channelId.trim().lowercase(Locale.ROOT)
-        activeTimers[key]
-    }
     var activeTab by rememberSaveable(lobby.channelId) { mutableStateOf(MpBoardTab.CONTROLS) }
     var selectedSlotForActions by remember { mutableStateOf<MpSlot?>(null) }
     var emptySlotToMove by remember { mutableStateOf<Int?>(null) }
@@ -252,14 +248,16 @@ fun MpLobbyBoard(
         onNotifyMessage("Match summary copied to clipboard")
     }
 
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val dialogShape = RoundedCornerShape(OsuRadius.xl)
     val buttonShape = RoundedCornerShape(OsuRadius.md)
     val chipShape = RoundedCornerShape(OsuRadius.md)
     val compactBtnPadding = PaddingValues(horizontal = OsuSpacing.md, vertical = OsuSpacing.xs)
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut)),
         verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
     ) {
         SeriesScoreboardHeaderCard(
@@ -282,89 +280,12 @@ fun MpLobbyBoard(
             onOpenMatchAnalyzer = onOpenMatchAnalyzer
         )
 
-        AnimatedVisibility(
-            visible = activeTimer != null,
-            enter = OsuMotion.expandEnter(),
-            exit = OsuMotion.expandExit()
-        ) {
-            activeTimer?.let { timer ->
-                val remaining = timer.remainingSeconds.coerceAtLeast(0)
-                val mins = remaining / 60
-                val secs = remaining % 60
-                val formattedTime = String.format(Locale.US, "%02d:%02d", mins, secs)
-                val total = timer.totalSeconds.coerceAtLeast(1)
-                val progress = (remaining.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                OsuAccentBarContainer(
-                    showAccentBar = true,
-                    accentColor = MaterialTheme.colorScheme.primary,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm),
-                        verticalArrangement = Arrangement.spacedBy(OsuSpacing.xs)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Timer,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (timer.isMatchStart) {
-                                        "Match starts in"
-                                    } else {
-                                        timer.label.ifBlank { "Timer" }
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
-                            ) {
-                                Text(
-                                    text = formattedTime,
-                                    style = MaterialTheme.typography.titleMedium.tnum(),
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                TextButton(
-                                    onClick = { onSendCommand("!mp aborttimer") },
-                                    shape = buttonShape,
-                                    contentPadding = PaddingValues(horizontal = OsuSpacing.sm, vertical = OsuSpacing.xxs),
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Text("Abort", style = MaterialTheme.typography.labelMedium)
-                                }
-                            }
-                        }
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                        )
-                    }
-                }
-            }
-        }
+        MpLobbyCountdownBanner(
+            timerManager = timerManager,
+            channelId = lobby.channelId,
+            buttonShape = buttonShape,
+            onSendCommand = onSendCommand
+        )
 
         OsuSegmentedBar(
             items = MpBoardTab.entries,
@@ -381,12 +302,17 @@ fun MpLobbyBoard(
             isNumeric = true
         )
 
-        when (activeTab) {
+        AnimatedContent(
+            targetState = activeTab,
+            transitionSpec = { OsuMotion.tabContentTransform() },
+            label = "mpBoardTabContent"
+        ) { tab ->
+            when (tab) {
             MpBoardTab.CONTROLS -> {
                 Surface(
                     shape = cardShape,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = osuHairlineBorder(),
+                    border = null,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth()
@@ -780,7 +706,7 @@ fun MpLobbyBoard(
                                                         Text(
                                                             text = mode.label,
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                            fontWeight = FontWeight.Medium,
                                                             color = if (selected) modeTint else MaterialTheme.colorScheme.onSurfaceVariant,
                                                             maxLines = 1,
                                                             softWrap = false,
@@ -999,7 +925,7 @@ fun MpLobbyBoard(
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = "${previewSlot.slotTag} · ${previewSlot.mods.ifBlank { "NF" }}",
+                                                    text = "${previewSlot.slotTag} (${previewSlot.mods.ifBlank { "NF" }})",
                                                     style = MaterialTheme.typography.labelSmall.tnum(),
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = MaterialTheme.colorScheme.primary
@@ -1008,7 +934,7 @@ fun MpLobbyBoard(
                                                     text = if (previewMeta != null) {
                                                         "${previewMeta.artist} - ${previewMeta.title} [${previewMeta.version}]"
                                                     } else if (resolvingPoolBeatmapId == previewSlot.beatmapId) {
-                                                        "ID: ${previewSlot.beatmapId} · Loading…"
+                                                        "Loading beatmap #${previewSlot.beatmapId}…"
                                                     } else {
                                                         "ID: ${previewSlot.beatmapId}"
                                                     },
@@ -1113,7 +1039,7 @@ fun MpLobbyBoard(
                     Surface(
                         shape = cardShape,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = osuHairlineBorder(),
+                        border = null,
                         tonalElevation = 0.dp,
                         shadowElevation = 0.dp,
                         modifier = Modifier.fillMaxWidth()
@@ -1201,7 +1127,7 @@ fun MpLobbyBoard(
                     Surface(
                         shape = cardShape,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = osuHairlineBorder(),
+                        border = null,
                         tonalElevation = 0.dp,
                         shadowElevation = 0.dp,
                         modifier = Modifier.fillMaxWidth()
@@ -1429,7 +1355,7 @@ fun MpLobbyBoard(
                     Surface(
                         shape = cardShape,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = osuHairlineBorder(),
+                        border = null,
                         tonalElevation = 0.dp,
                         shadowElevation = 0.dp,
                         modifier = Modifier.fillMaxWidth()
@@ -1469,7 +1395,7 @@ fun MpLobbyBoard(
                 Surface(
                     shape = cardShape,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = osuHairlineBorder(),
+                    border = null,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth()
@@ -1490,7 +1416,7 @@ fun MpLobbyBoard(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Tap to send · {red}, {blue}, {score}, {mp}",
+                                    text = "{red}, {blue}, {score}, {mp}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1551,6 +1477,7 @@ fun MpLobbyBoard(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2255,7 +2182,7 @@ private fun SeriesScoreboardHeaderCard(
     onOpenMatchAnalyzer: ((Long) -> Unit)? = null
 ) {
     val surfaces = LocalOsuSurfaces.current
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val chipShape = RoundedCornerShape(OsuRadius.md)
     val stepperShape = RoundedCornerShape(OsuRadius.sm)
     Surface(
@@ -2299,9 +2226,9 @@ private fun SeriesScoreboardHeaderCard(
                         )
                         Text(
                             text = buildString {
-                                append("· ${lobby.teamMode} · ${lobby.winCondition} · ${lobby.activeMods}")
-                                if (lobby.isLocked) append(" · Locked")
-                                if (lobby.isClosed) append(" · Closed")
+                                append("${lobby.teamMode}, ${lobby.winCondition}, ${lobby.activeMods}")
+                                if (lobby.isLocked) append(", Locked")
+                                if (lobby.isClosed) append(", Closed")
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2782,7 +2709,7 @@ private fun SeriesScoreboardHeaderCard(
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = FontWeight.Medium,
                                 color = toggleFg,
                                 maxLines = 1,
                                 softWrap = false,
@@ -2970,23 +2897,18 @@ private fun MpSlotCell(
     modifier: Modifier = Modifier
 ) {
     val surfaces = LocalOsuSurfaces.current
-    val teamBarColor = when (slot.team) {
-        MpTeam.RED -> TeamRed
-        MpTeam.BLUE -> TeamBlue
-        MpTeam.NONE -> MaterialTheme.colorScheme.outlineVariant
-    }
     val containerColor = if (slot.username != null) {
         MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
         MaterialTheme.colorScheme.surfaceContainerLow
     }
 
-    OsuAccentBarContainer(
-        showAccentBar = true,
-        accentColor = teamBarColor,
-        containerColor = containerColor,
-        shape = RoundedCornerShape(OsuRadius.md),
+    Surface(
         onClick = onClick,
+        shape = RoundedCornerShape(OsuRadius.md),
+        color = containerColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
         modifier = modifier
     ) {
         Column(modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm)) {
@@ -3076,6 +2998,107 @@ private fun MpSlotCell(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MpLobbyCountdownBanner(
+    timerManager: MpTimerManager?,
+    channelId: String,
+    buttonShape: RoundedCornerShape,
+    onSendCommand: (String) -> Unit
+) {
+    val activeTimers by timerManager?.activeTimers?.collectAsStateWithLifecycle(initialValue = emptyMap())
+        ?: remember { mutableStateOf(emptyMap()) }
+    val activeTimer = remember(activeTimers, channelId) {
+        val key = channelId.trim().lowercase(Locale.ROOT)
+        activeTimers[key]
+    }
+    AnimatedVisibility(
+        visible = activeTimer != null,
+        enter = OsuMotion.expandEnter(),
+        exit = OsuMotion.expandExit()
+    ) {
+        activeTimer?.let { timer ->
+            val remaining = timer.remainingSeconds.coerceAtLeast(0)
+            val mins = remaining / 60
+            val secs = remaining % 60
+            val formattedTime = String.format(Locale.US, "%02d:%02d", mins, secs)
+            val total = timer.totalSeconds.coerceAtLeast(1)
+            val progress = (remaining.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            Surface(
+                shape = RoundedCornerShape(OsuRadius.md),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = osuHairlineBorder(),
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(OsuSpacing.xs)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Timer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (timer.isMatchStart) {
+                                    "Match starts in"
+                                } else {
+                                    timer.label.ifBlank { "Timer" }
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                        ) {
+                            Text(
+                                text = formattedTime,
+                                style = MaterialTheme.typography.titleMedium.tnum(),
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            TextButton(
+                                onClick = { onSendCommand("!mp aborttimer") },
+                                shape = buttonShape,
+                                contentPadding = PaddingValues(horizontal = OsuSpacing.sm, vertical = OsuSpacing.xxs),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("Abort", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                }
             }
         }
     }

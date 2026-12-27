@@ -10,6 +10,11 @@ private const val TNUM = "tnum"
 
 val TnumTextStyle = TextStyle(fontFeatureSettings = TNUM)
 
+/**
+ * Reusable numeric/metric typography for PP, rank, accuracy, BPM, stars, and timers.
+ */
+val OsuNumericStyle: TextStyle = TnumTextStyle
+
 fun TextStyle.tnum(): TextStyle = copy(fontFeatureSettings = TNUM)
 
 val OsuTypography = Typography(
@@ -26,10 +31,10 @@ val OsuTypography = Typography(
         letterSpacing = (-0.15).sp
     ),
     headlineMedium = TextStyle(
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
-        letterSpacing = (-0.1).sp
+        letterSpacing = (-0.3).sp
     ),
     headlineSmall = TextStyle(
         fontWeight = FontWeight.SemiBold,
@@ -38,10 +43,10 @@ val OsuTypography = Typography(
         letterSpacing = 0.sp
     ),
     titleLarge = TextStyle(
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Bold,
         fontSize = 17.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.sp
+        letterSpacing = (-0.3).sp
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
@@ -65,7 +70,7 @@ val OsuTypography = Typography(
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
         lineHeight = 20.sp,
-        letterSpacing = 0.sp
+        letterSpacing = (-0.1).sp
     ),
     bodySmall = TextStyle(
         fontWeight = FontWeight.Normal,

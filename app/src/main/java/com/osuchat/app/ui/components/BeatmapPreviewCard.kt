@@ -3,10 +3,15 @@ package com.osuchat.app.ui.components
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -143,17 +148,25 @@ fun BeatmapPreviewCard(
         isLoading = false
     }
 
+    val cardInteraction = remember { MutableInteractionSource() }
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clickable {
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+            .osuPressScale(interactionSource = cardInteraction)
+            .clickable(interactionSource = cardInteraction, indication = LocalIndication.current) {
                 runCatching {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(linkRef.url)))
                 }
             },
-        shape = RoundedCornerShape(OsuRadius.lg),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = osuHairlineBorder(),
+        shape = RoundedCornerShape(16.dp),
+        color = surfaces.surfaceDefault,
+        border = null,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
     ) {
@@ -201,21 +214,6 @@ fun BeatmapPreviewCard(
                         Spacer(modifier = Modifier.width(OsuSpacing.xs))
                         Text("Retry", style = MaterialTheme.typography.labelSmall)
                     }
-                }
-                OsuHairlineDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Tap card to open in browser",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
         } else {
@@ -272,13 +270,30 @@ fun BeatmapPreviewCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "${map.artist} · ${map.creator}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.84f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                            ) {
+                                if (map.artist.isNotBlank()) {
+                                    Text(
+                                        text = map.artist,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.84f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                }
+                                if (map.creator.isNotBlank()) {
+                                    Text(
+                                        text = map.creator,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.68f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                             Spacer(modifier = Modifier.height(OsuSpacing.xs))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -304,7 +319,7 @@ fun BeatmapPreviewCard(
                                 onToggleAudio(map.beatmapsetId, map.previewAudioUrl)
                             },
                             modifier = Modifier
-                                .size(40.dp)
+                                .size(44.dp)
                                 .clip(RoundedCornerShape(OsuRadius.md))
                                 .background(playBg)
                         ) {
@@ -335,18 +350,22 @@ fun BeatmapPreviewCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.xs)
                     )
-                } else if (isThisSet && (isPlayingThis || audioState.progress > 0f)) {
-                    LinearProgressIndicator(
-                        progress = { audioState.progress.coerceIn(0f, 1f) },
+                } else {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(2.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                    )
+                            .height(2.dp)
+                    ) {
+                        if (isThisSet && (isPlayingThis || audioState.progress > 0f)) {
+                            LinearProgressIndicator(
+                                progress = { audioState.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(2.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
+                        }
+                    }
                 }
-
-                OsuHairlineDivider()
 
                 Row(
                     modifier = Modifier
@@ -357,14 +376,26 @@ fun BeatmapPreviewCard(
                 ) {
                     val safeBpm = if (map.bpm.isFinite() && map.bpm >= 0.0) map.bpm.roundToInt() else 0
                     val safeLen = map.totalLengthSeconds.coerceAtLeast(0)
-                    Text(
-                        text = "$safeBpm BPM · ${BeatmapUrlParser.formatDuration(safeLen)}",
-                        style = MaterialTheme.typography.labelSmall.tnum(),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f, fill = false)
-                    )
+                    ) {
+                        Text(
+                            text = "$safeBpm BPM",
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = BeatmapUrlParser.formatDuration(safeLen),
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Spacer(modifier = Modifier.width(OsuSpacing.sm))
                     val csStr = if (map.cs.isFinite()) String.format(Locale.US, "%.1f", map.cs) else "—"
                     val arStr = if (map.ar.isFinite()) String.format(Locale.US, "%.1f", map.ar) else "—"
@@ -552,6 +583,12 @@ fun UserProfilePreviewCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
             .clickable {
                 val target = profile ?: PlayerProfile(
                     userId = linkRef.userId,

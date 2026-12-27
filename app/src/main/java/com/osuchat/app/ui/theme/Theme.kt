@@ -1,11 +1,18 @@
 package com.osuchat.app.ui.theme
 
 import android.app.Activity
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -27,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.osuchat.app.domain.model.ThemeMode
@@ -71,15 +79,33 @@ object OsuRadius {
  */
 object OsuMotion {
     val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-    const val FastMs = 150
-    const val StandardMs = 200
-    const val ExpandMs = 220
+    const val FastMs = 170
+    const val StandardMs = 230
+    const val ExpandMs = 230
 
     fun <T> colorSpec(durationMillis: Int = FastMs): AnimationSpec<T> =
-        tween(durationMillis = durationMillis, easing = EaseOut)
+        spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
 
     fun floatSpec(durationMillis: Int = StandardMs): FiniteAnimationSpec<Float> =
-        tween(durationMillis = durationMillis, easing = EaseOut)
+        spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
+
+    fun springSpec(): FiniteAnimationSpec<Float> =
+        spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
+
+    fun sizeSpec(): FiniteAnimationSpec<IntSize> =
+        spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        )
 
     fun expandEnter(): EnterTransition =
         fadeIn(tween(ExpandMs, easing = EaseOut)) +
@@ -92,6 +118,15 @@ object OsuMotion {
     fun fadeEnter(): EnterTransition = fadeIn(tween(FastMs, easing = EaseOut))
 
     fun fadeExit(): ExitTransition = fadeOut(tween(FastMs, easing = EaseOut))
+
+    /**
+     * Crisp zero-layout-shift tab/screen transition: subtle slide + fade with a matching fade-out.
+     */
+    fun tabContentTransform(): ContentTransform =
+        (fadeIn(tween(StandardMs, easing = FastOutSlowInEasing)) +
+            slideInHorizontally(tween(StandardMs, easing = FastOutSlowInEasing)) { it / 24 } +
+            scaleIn(tween(StandardMs, easing = FastOutSlowInEasing), initialScale = 0.985f)) togetherWith
+            fadeOut(tween(FastMs, easing = FastOutSlowInEasing))
 }
 
 @Immutable

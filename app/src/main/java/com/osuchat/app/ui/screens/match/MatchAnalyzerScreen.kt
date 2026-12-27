@@ -2,7 +2,9 @@ package com.osuchat.app.ui.screens.match
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -79,7 +82,6 @@ import com.osuchat.app.domain.model.MatchPlayerStanding
 import com.osuchat.app.domain.model.MpTeam
 import com.osuchat.app.domain.model.PlayerProfile
 import com.osuchat.app.ui.components.GradeBadge
-import com.osuchat.app.ui.components.OsuAccentBarContainer
 import com.osuchat.app.ui.components.OsuEmptyState
 import com.osuchat.app.ui.components.OsuFilterChip
 import com.osuchat.app.ui.components.OsuGroupedContainer
@@ -417,26 +419,28 @@ fun MatchAnalyzerScreen(
                                 OsuGroupedContainer {
                                     OsuEmptyState(
                                         icon = Icons.Rounded.EmojiEvents,
-                                        title = "No completed maps",
-                                        subtitle = "No completed maps recorded in this match yet"
+                                        title = "No completed maps"
                                     )
                                 }
                             }
                         } else {
-                            when (state.activeTab) {
+                            item(key = "analyzer_tab_content", contentType = "analyzer_tab_content") {
+                                AnimatedContent(
+                                    targetState = state.activeTab,
+                                    transitionSpec = { OsuMotion.tabContentTransform() },
+                                    label = "analyzerTabContent"
+                                ) { tab ->
+                                    Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)) {
+                                        when (tab) {
                                 MatchAnalyzerTab.PLAYERS -> {
                                     if (analytics.playerStandings.isEmpty()) {
-                                        item(key = "no_counted_players", contentType = "empty") {
                                             OsuGroupedContainer {
                                                 OsuEmptyState(
                                                     icon = Icons.Rounded.EmojiEvents,
-                                                    title = "No counted maps",
-                                                    subtitle = "All played maps are currently marked as warmup"
+                                                    title = "No counted maps"
                                                 )
                                             }
-                                        }
                                     } else {
-                                        item(key = "player_standings_group", contentType = "player_standings") {
                                             OsuGroupedContainer {
                                                 Row(
                                                     modifier = Modifier
@@ -484,21 +488,21 @@ fun MatchAnalyzerScreen(
                                             }
                                         }
                                     }
-                                }
                                 MatchAnalyzerTab.MAPS -> {
-                                    itemsIndexed(
-                                        items = analytics.games,
-                                        key = { idx, it -> "game_${idx}_${it.game.gameId}" },
-                                        contentType = { _, _ -> "game_item" }
-                                    ) { _, item ->
-                                        MatchGameBreakdownCard(
-                                            item = item,
-                                            isExpanded = item.game.gameId in state.expandedGameIds,
-                                            onToggleExpand = { viewModel.toggleGameExpanded(item.game.gameId) },
-                                            onToggleWarmup = { viewModel.toggleGameWarmup(item.game.gameId) },
-                                            onOpenBeatmap = { viewModel.openBeatmapDetails(item.game) },
-                                            onOpenPlayer = { uid -> viewModel.openPlayerProfile(uid.toString()) }
-                                        )
+                                    analytics.games.forEachIndexed { idx, mapItem ->
+                                        key(mapItem.game.gameId) {
+                                            MatchGameBreakdownCard(
+                                                item = mapItem,
+                                                isExpanded = mapItem.game.gameId in state.expandedGameIds,
+                                                onToggleExpand = { viewModel.toggleGameExpanded(mapItem.game.gameId) },
+                                                onToggleWarmup = { viewModel.toggleGameWarmup(mapItem.game.gameId) },
+                                                onOpenBeatmap = { viewModel.openBeatmapDetails(mapItem.game) },
+                                                onOpenPlayer = { uid -> viewModel.openPlayerProfile(uid.toString()) }
+                                            )
+                                        }
+                                    }
+                                }
+                                        }
                                     }
                                 }
                             }
@@ -563,20 +567,29 @@ private fun MatchSummaryHeaderCard(
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut)),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = buildString {
-                        append("${analytics.countedMapCount} maps counted")
-                        if (analytics.warmupMapCount > 0) {
-                            append(" · ${analytics.warmupMapCount} warmup")
-                        }
-                    },
-                    style = MaterialTheme.typography.labelMedium.tnum(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                ) {
+                    Text(
+                        text = "${analytics.countedMapCount} maps counted",
+                        style = MaterialTheme.typography.labelMedium.tnum(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (analytics.warmupMapCount > 0) {
+                        Text(
+                            text = "${analytics.warmupMapCount} warmup",
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = surfaces.textMuted
+                        )
+                    }
+                }
                 Text(
                     text = "Skip warmups",
                     style = MaterialTheme.typography.labelSmall,
@@ -599,10 +612,12 @@ private fun MatchSummaryHeaderCard(
             }
 
             analytics.mvpPlayer?.let { mvp ->
-                OsuAccentBarContainer(
-                    showAccentBar = true,
-                    accentColor = MaterialTheme.colorScheme.primary,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                Surface(
+                    shape = RoundedCornerShape(OsuRadius.md),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 0.dp,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier.padding(OsuSpacing.md),
@@ -639,17 +654,26 @@ private fun MatchSummaryHeaderCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "Avg %s · %.2f%% · %d maps",
-                                    intFmt.format(mvp.averageScore),
-                                    mvp.averageAccuracy,
-                                    mvp.mapsPlayed
-                                ),
-                                style = MaterialTheme.typography.labelSmall.tnum(),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                            ) {
+                                Text(
+                                    text = "Avg ${intFmt.format(mvp.averageScore)}",
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.2f%%", mvp.averageAccuracy),
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "${mvp.mapsPlayed} maps",
+                                    style = MaterialTheme.typography.labelSmall.tnum(),
+                                    color = surfaces.textMuted
+                                )
+                            }
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
@@ -981,12 +1005,13 @@ private fun MatchGamePlayerRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
     ) {
-        Box(
-            modifier = Modifier
-                .width(OsuRadius.accentBar)
-                .height(24.dp)
-                .background(teamTint, RoundedCornerShape(OsuRadius.xs))
-        )
+        if (score.team != MpTeam.NONE) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(teamTint, CircleShape)
+            )
+        }
         score.rank?.takeIf { it.isNotBlank() }?.let { r ->
             GradeBadge(grade = r)
         }
@@ -1011,18 +1036,28 @@ private fun MatchGamePlayerRow(
                     )
                 }
             }
-            val modsLabel = if (score.mods.isEmpty()) "" else " +${score.mods.joinToString("")}"
-            Text(
-                text = String.format(
-                    Locale.US,
-                    "%.2f%% · %dx%s",
-                    score.accuracy,
-                    score.maxCombo,
-                    modsLabel
-                ),
-                style = MaterialTheme.typography.labelSmall.tnum(),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+            ) {
+                Text(
+                    text = String.format(Locale.US, "%.2f%%", score.accuracy),
+                    style = MaterialTheme.typography.labelSmall.tnum(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "${score.maxCombo}x",
+                    style = MaterialTheme.typography.labelSmall.tnum(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (score.mods.isNotEmpty()) {
+                    Text(
+                        text = "+${score.mods.joinToString("")}",
+                        style = MaterialTheme.typography.labelSmall.tnum(),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
         }
         Text(
             text = intFmt.format(score.score),

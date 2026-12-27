@@ -48,6 +48,9 @@ class CloudflareChallengeManager @Inject constructor(
     @Volatile
     private var lastResolutionSucceeded: Boolean = false
 
+    @Volatile
+    private var lastWebViewSyncAtMillis: Long = 0L
+
     private val _challengeUrl = MutableStateFlow<String?>(null)
     val challengeUrl: StateFlow<String?> = _challengeUrl.asStateFlow()
 
@@ -82,7 +85,11 @@ class CloudflareChallengeManager @Inject constructor(
             if (isCookieStrippedEndpoint(url.encodedPath)) return emptyList()
             ensureLoaded()
             val now = System.currentTimeMillis()
-            if (isOsuHost(url.host) && !hasCookieNamed("cf_clearance", now)) {
+            if (isOsuHost(url.host) &&
+                !hasCookieNamed("cf_clearance", now) &&
+                (now - lastWebViewSyncAtMillis) >= WEBVIEW_SYNC_THROTTLE_MS
+            ) {
+                lastWebViewSyncAtMillis = now
                 syncCookiesFromWebView(url.toString())
             }
             return synchronized(cookieStoreLock) {
@@ -208,6 +215,7 @@ class CloudflareChallengeManager @Inject constructor(
         lastVerifiedAtMillis = 0L
         lastResolutionAtMillis = 0L
         lastResolutionSucceeded = false
+        lastWebViewSyncAtMillis = 0L
         runCatching {
             val manager = CookieManager.getInstance()
             val expiredCookies = listOf(
@@ -221,7 +229,7 @@ class CloudflareChallengeManager @Inject constructor(
             val cookieTargets = listOf(
                 "https://osu.ppy.sh/",
                 "https://osu.ppy.sh/home",
-                "https://.ppy.sh/"
+                "https://ppy.sh/"
             )
             for (target in cookieTargets) {
                 for (expired in expiredCookies) {
@@ -234,7 +242,7 @@ class CloudflareChallengeManager @Inject constructor(
 
     fun syncCookiesFromWebView(url: String = DEFAULT_OSU_URL) {
         ensureLoaded()
-        runCatching { CookieManager.getInstance().flush() }
+        lastWebViewSyncAtMillis = System.currentTimeMillis()
         val rawHeader = runCatching {
             CookieManager.getInstance().getCookie(url)
         }.getOrNull()?.trim().orEmpty()
@@ -408,6 +416,7 @@ class CloudflareChallengeManager @Inject constructor(
         const val DEFAULT_CHALLENGE_TIMEOUT_MS = 120_000L
 
         private const val RECENT_VERIFICATION_GRACE_MS = 5_000L
+        private const val WEBVIEW_SYNC_THROTTLE_MS = 30_000L
         private const val WEBVIEW_COOKIE_TTL_MS = 30L * 24L * 60L * 60L * 1000L
         private const val PREFS_NAME = "osu_cookies_prefs"
         private const val KEY_COOKIES_JSON = "cookies_json"

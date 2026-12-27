@@ -1,6 +1,9 @@
 package com.osuchat.app.ui.screens.home
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -81,6 +85,7 @@ import com.osuchat.app.ui.components.OsuEmptyState
 import com.osuchat.app.ui.components.OsuFilterChip
 import com.osuchat.app.ui.components.OsuGroupedContainer
 import com.osuchat.app.ui.components.OsuHairlineDivider
+import com.osuchat.app.ui.components.osuPressScale
 import com.osuchat.app.ui.theme.OsuMotion
 import com.osuchat.app.ui.theme.OsuRadius
 import com.osuchat.app.ui.theme.OsuSpacing
@@ -168,7 +173,7 @@ fun MultiplayerHubSection(
         }
     }
 
-    val cardShape = RoundedCornerShape(OsuRadius.lg)
+    val cardShape = RoundedCornerShape(OsuRadius.xl)
     val dialogShape = RoundedCornerShape(OsuRadius.xl)
     val controlShape = RoundedCornerShape(OsuRadius.md)
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -239,11 +244,7 @@ fun MultiplayerHubSection(
                         keyboardActions = KeyboardActions(onDone = { submitCreate() }),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        text = "Creates a room via BanchoBot (!mp make) and opens #mp_<id>",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+
                 }
             },
             confirmButton = {
@@ -284,7 +285,7 @@ fun MultiplayerHubSection(
                 Surface(
                     shape = cardShape,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = osuHairlineBorder(statusTint.copy(alpha = 0.4f)),
+                    border = null,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth()
@@ -323,7 +324,14 @@ fun MultiplayerHubSection(
             val showPanel = activeLobby == null || isCreateJoinExpanded
             OsuGroupedContainer {
                 Column(
-                    modifier = Modifier.padding(OsuSpacing.md),
+                    modifier = Modifier
+                        .animateContentSize(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                        .padding(OsuSpacing.md),
                     verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
                 ) {
                     Row(
@@ -390,16 +398,19 @@ fun MultiplayerHubSection(
                         exit = OsuMotion.expandExit()
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)) {
+                            val wizardPressInteraction = remember { MutableInteractionSource() }
                             Button(
                                 onClick = {
                                     onClearMatchSetupWizardError()
                                     showMatchWizardDialog = true
                                 },
                                 enabled = !isBusy && !isWizardRunning,
+                                interactionSource = wizardPressInteraction,
                                 shape = controlShape,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(46.dp)
+                                    .osuPressScale(interactionSource = wizardPressInteraction)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Tune,
@@ -573,8 +584,7 @@ fun MultiplayerHubSection(
                 OsuGroupedContainer {
                     OsuEmptyState(
                         icon = Icons.Rounded.Groups,
-                        title = "No active multiplayer lobby",
-                        subtitle = "Use the match setup wizard or join a match by ID or URL above"
+                        title = "No active multiplayer lobby"
                     )
                 }
             }
@@ -583,7 +593,7 @@ fun MultiplayerHubSection(
                 Surface(
                     shape = cardShape,
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.3f),
-                    border = osuHairlineBorder(MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    border = null,
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                     modifier = Modifier.fillMaxWidth()

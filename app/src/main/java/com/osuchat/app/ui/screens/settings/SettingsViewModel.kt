@@ -146,9 +146,6 @@ class SettingsViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            loadSeasonalBackgrounds()
-        }
-        viewModelScope.launch {
             chatRepository.settings
                 .map { it.authMode to it.username }
                 .distinctUntilChanged()
@@ -387,7 +384,7 @@ class SettingsViewModel @Inject constructor(
         if (normalized.length < 2 || normalized.any { it.isWhitespace() }) {
             return "Channel name cannot contain spaces"
         }
-        if (!normalized.matches(Regex("^#[a-z0-9_+.-]{1,48}$"))) {
+        if (!normalized.matches(AUTO_JOIN_CHANNEL_REGEX)) {
             return "Use letters, numbers, '_', '+', '.', or '-' after #"
         }
         val current = uiState.value.settings.autoJoinChannels
@@ -596,5 +593,9 @@ class SettingsViewModel @Inject constructor(
                 isLoggingOut.value = false
             }
         }
+    }
+
+    companion object {
+        private val AUTO_JOIN_CHANNEL_REGEX = Regex("^#[a-z0-9_+.-]{1,48}$")
     }
 }

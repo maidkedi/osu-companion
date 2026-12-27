@@ -127,9 +127,7 @@ class BanchoQuickSettingsTileService : TileService() {
                     }
                 }
 
-                if (fgsStarted) {
-                    repo.reconnectIfAuthenticated()
-                } else {
+                if (!fgsStarted) {
                     launchMainActivityAndCollapse(autoConnect = true)
                 }
             }

@@ -1,5 +1,6 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.osuchat.app.domain.model.BookmarkedMessageItem
 import com.osuchat.app.ui.theme.LocalOsuSurfaces
+import com.osuchat.app.ui.theme.OsuMotion
 import com.osuchat.app.ui.theme.OsuRadius
 import com.osuchat.app.ui.theme.OsuSpacing
 import com.osuchat.app.ui.theme.osuHairlineBorder
@@ -95,6 +97,7 @@ fun BookmarksBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .animateContentSize(animationSpec = androidx.compose.animation.core.tween(OsuMotion.ExpandMs, easing = OsuMotion.EaseOut))
                 .padding(horizontal = OsuSpacing.lg)
                 .padding(bottom = OsuSpacing.lg)
         ) {
@@ -174,6 +177,7 @@ fun BookmarksBottomSheet(
                             shadowElevation = 0.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .animateItem()
                                 .clickable {
                                     onDismiss()
                                     onOpenChannel(item.channelId)
@@ -231,36 +235,29 @@ fun BookmarksBottomSheet(
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.End
                                 ) {
-                                    Text(
-                                        text = "Tap to open channel",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = surfaces.textMuted
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconButton(
-                                            onClick = { onCopyText(item.content) },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ContentCopy,
-                                                contentDescription = "Copy bookmarked message",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onDeleteBookmark(item.messageId) },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = "Remove bookmark",
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
+                                    IconButton(
+                                        onClick = { onCopyText(item.content) },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "Copy bookmarked message",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteBookmark(item.messageId) },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Remove bookmark",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
                                     }
                                 }
                             }

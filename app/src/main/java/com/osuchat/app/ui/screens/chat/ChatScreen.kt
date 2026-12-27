@@ -7,7 +7,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,6 +46,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -102,7 +108,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -121,8 +129,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
@@ -166,6 +180,7 @@ import com.osuchat.app.ui.components.OsuGroupedContainer
 import com.osuchat.app.ui.components.OsuHairlineDivider
 import com.osuchat.app.ui.components.OsuMicroTag
 import com.osuchat.app.ui.components.PlayerAvatar
+import com.osuchat.app.ui.components.osuPressScale
 import com.osuchat.app.ui.components.PlayerStatsBottomSheet
 import com.osuchat.app.ui.components.ScoreCardShareDialog
 import com.osuchat.app.ui.components.TrackedPlayerAlertsDialog
@@ -182,6 +197,8 @@ import com.osuchat.app.ui.theme.StatusRead
 import com.osuchat.app.ui.theme.osuHairlineBorder
 import com.osuchat.app.ui.theme.tnum
 import com.osuchat.app.util.BeatmapUrlParser
+import com.osuchat.app.util.MessageLinkParser
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -239,10 +256,10 @@ fun ChatScreen(
         }
     }
 
-    var inputValue by rememberSaveable(activeChannelId, stateSaver = TextFieldValue.Saver) {
+    val inputValueState = rememberSaveable(activeChannelId, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
-    var replyTarget by remember(activeChannelId) { mutableStateOf<ChatMessage?>(null) }
+    val replyTargetState = remember(activeChannelId) { mutableStateOf<ChatMessage?>(null) }
     var showOverflowMenu by remember(activeChannelId) { mutableStateOf(false) }
     var showNotifMenu by remember(activeChannelId) { mutableStateOf(false) }
     var showWallpaperSheet by remember(activeChannelId) { mutableStateOf(false) }
@@ -369,7 +386,9 @@ fun ChatScreen(
     }
 
     val connectedAt = state.sessionConnectedAt
-    val hasCachedHistory = connectedAt > 0L && displayMessages.any { it.timestamp < connectedAt }
+    val hasCachedHistory = remember(displayMessages, connectedAt) {
+        connectedAt > 0L && displayMessages.any { it.timestamp < connectedAt }
+    }
     val firstLiveIndex = remember(displayMessages, hasCachedHistory, connectedAt) {
         if (hasCachedHistory) {
             displayMessages.indexOfFirst { it.timestamp >= connectedAt }
@@ -685,7 +704,7 @@ fun ChatScreen(
             },
             onMentionUser = { username ->
                 showUsersSheet = false
-                inputValue = insertMentionAtCursor(inputValue, username)
+                inputValueState.value = insertMentionAtCursor(inputValueState.value, username)
                 composerFocusRequester.requestFocus()
             }
         )
@@ -1014,11 +1033,51 @@ fun ChatScreen(
                         val resolveBeatmapCb = remember(viewModel) { viewModel::resolveBeatmap }
                         val resolveUserProfileCb = remember(viewModel) { viewModel::resolveUserProfile }
                         val toggleAudioCb = remember(viewModel) { viewModel::toggleBeatmapAudio }
-                        val idleAudioState = remember { AudioPlaybackState() }
                         val openUserProfileCb = remember(viewModel) {
                             { profile: PlayerProfile ->
                                 val target = if (profile.userId > 0L) profile.userId.toString() else profile.username
                                 viewModel.openPlayerProfile(target)
+                            }
+                        }
+                        val precomputedRows = remember(
+                            displayMessages,
+                            isDm,
+                            hasCachedHistory,
+                            firstLiveIndex,
+                            state.selfUserId,
+                            state.selfUsername,
+                            state.selfIrcUsername,
+                            state.ignoredUsers,
+                            state.ignoreDisplayMode,
+                            revealedIgnoredMessageIds,
+                            state.userColors
+                        ) {
+                            buildChatMessageRows(
+                                displayMessages = displayMessages,
+                                isDm = isDm,
+                                hasCachedHistory = hasCachedHistory,
+                                firstLiveIndex = firstLiveIndex,
+                                selfUserId = state.selfUserId,
+                                selfUsername = state.selfUsername,
+                                selfIrcUsername = state.selfIrcUsername,
+                                ignoredUsers = state.ignoredUsers,
+                                ignoreDisplayMode = state.ignoreDisplayMode,
+                                revealedIgnoredMessageIds = revealedIgnoredMessageIds,
+                                userColors = state.userColors
+                            )
+                        }
+                        val cachedRows = remember(precomputedRows, hasCachedHistory, firstLiveIndex) {
+                            if (hasCachedHistory && firstLiveIndex in 0..precomputedRows.size) {
+                                precomputedRows.subList(0, firstLiveIndex)
+                            } else {
+                                emptyList()
+                            }
+                        }
+                        val liveRows = remember(precomputedRows, hasCachedHistory, firstLiveIndex) {
+                            if (hasCachedHistory && firstLiveIndex in 0..precomputedRows.size) {
+                                precomputedRows.subList(firstLiveIndex, precomputedRows.size)
+                            } else {
+                                precomputedRows
                             }
                         }
 
@@ -1040,135 +1099,133 @@ fun ChatScreen(
                                 }
                             }
 
-                            displayMessages.forEachIndexed { index, msg ->
-                                val dividerBefore = hasCachedHistory && firstLiveIndex == index
-                                if (dividerBefore) {
-                                    item(key = "live_chat_divider", contentType = "live_divider") {
-                                        LiveChatHistoryDivider()
-                                    }
-                                }
-                                val msgOutgoing = msg.isOutgoing || BeatmapUrlParser.isSelfOsuSender(
-                                    senderName = msg.senderName,
-                                    senderId = msg.senderId,
-                                    currentUserId = state.selfUserId,
-                                    currentUsername = state.selfUsername,
-                                    currentIrcUsername = state.selfIrcUsername
-                                )
-                                val canIgnoreSender = !msgOutgoing &&
-                                    msg.senderName.isNotBlank() &&
-                                    !msg.senderName.equals("BanchoBot", ignoreCase = true) &&
-                                    !msg.senderName.equals("System", ignoreCase = true)
-                                val isSenderIgnored = canIgnoreSender &&
-                                    BeatmapUrlParser.normalizeOsuNick(msg.senderName) in state.ignoredUsers
-                                val isCollapsedIgnored = !isDm &&
-                                    isSenderIgnored &&
-                                    state.ignoreDisplayMode == "COLLAPSE" &&
-                                    msg.id !in revealedIgnoredMessageIds
-                                if (isCollapsedIgnored) {
-                                    item(key = msg.id, contentType = "ignored_collapsed_msg") {
-                                        Surface(
-                                            onClick = { revealedIgnoredMessageIds = revealedIgnoredMessageIds + msg.id },
-                                            shape = RoundedCornerShape(OsuRadius.md),
-                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                            border = osuHairlineBorder(),
-                                            tonalElevation = 0.dp,
-                                            shadowElevation = 0.dp,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = OsuSpacing.xxs)
-                                        ) {
-                                            Text(
-                                                text = "Ignored message from ${msg.senderName} — tap to reveal",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm)
-                                            )
-                                        }
-                                    }
-                                    return@forEachIndexed
-                                }
-                                val prev = displayMessages.getOrNull(index - 1)
-                                val prevOutgoing = prev?.let {
-                                    it.isOutgoing || BeatmapUrlParser.isSelfOsuSender(
-                                        senderName = it.senderName,
-                                        senderId = it.senderId,
-                                        currentUserId = state.selfUserId,
-                                        currentUsername = state.selfUsername,
-                                        currentIrcUsername = state.selfIrcUsername
-                                    )
-                                }
-                                // Group consecutive messages from same sender within 2 minutes
-                                val isGroupStart = dividerBefore || prev == null ||
-                                    prevOutgoing != msgOutgoing ||
-                                    !prev.senderName.equals(msg.senderName, ignoreCase = true) ||
-                                    prev.isAction || msg.isAction ||
-                                    (msg.timestamp - prev.timestamp) > 120_000L
-                                val msgContentType = when {
-                                    msg.isAction -> "action_msg"
-                                    msg.inlineEmbeds.isNotEmpty() || msg.beatmapUrls.isNotEmpty() || msg.imageUrls.isNotEmpty() -> "embed_msg"
-                                    msgOutgoing -> "outgoing_msg"
-                                    else -> "incoming_msg"
-                                }
-                                val senderColorInfo = if (!isDm && !msgOutgoing) {
-                                    state.userColors[BeatmapUrlParser.normalizeOsuNick(msg.senderName)]
-                                } else {
-                                    null
-                                }
-                                val hasBeatmapEmbed = msg.beatmapUrls.isNotEmpty() ||
-                                    msg.inlineEmbeds.any { it is ChatInlineEmbed.Beatmap }
-                                item(key = msg.id, contentType = msgContentType) {
-                                    MessageBubbleItem(
-                                        message = msg,
-                                        effectiveIsOutgoing = msgOutgoing,
-                                        senderColorInfo = senderColorInfo,
-                                        isBookmarked = msg.id in state.bookmarkedMessageIds,
-                                        isSenderIgnored = isSenderIgnored,
-                                        canIgnoreSender = canIgnoreSender,
+                            if (cachedRows.isNotEmpty()) {
+                                itemsIndexed(
+                                    items = cachedRows,
+                                    key = { _, row -> row.message.id },
+                                    contentType = { _, row -> row.contentType }
+                                ) { _, row ->
+                                    // No fade-in/out animation here: the default fadeInSpec of
+                                    // Modifier.animateItem() made every row visibly flash whenever it
+                                    // re-entered composition (new message arrival, cached/live list
+                                    // re-split on reconnect, IME resize re-layout, scroll recycling).
+                                    Box(modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)) {
+                                    ChatMessageRowContent(
+                                        row = row,
+                                        isDm = isDm,
+                                        isBookmarked = row.message.id in state.bookmarkedMessageIds,
                                         isConnected = state.connectionStatus == ConnectionStatus.ONLINE,
-                                        showAvatarColumn = !isDm,
-                                        showSenderHeader = !msgOutgoing && !isDm,
-                                        isGroupStart = isGroupStart,
-                                        audioState = if (hasBeatmapEmbed) state.audioState else idleAudioState,
+                                        audioStateFlow = if (row.hasBeatmapEmbed) viewModel.audioState else null,
                                         resolveBeatmap = resolveBeatmapCb,
                                         resolveUserProfile = resolveUserProfileCb,
                                         onToggleAudio = toggleAudioCb,
+                                        onRevealIgnored = {
+                                            revealedIgnoredMessageIds = revealedIgnoredMessageIds + row.message.id
+                                        },
                                         onImageClick = { previewImageUrl = it },
                                         onAvatarClick = {
-                                            if (msg.senderName.isNotBlank()) {
-                                                viewModel.openPlayerProfile(msg.senderName)
+                                            if (row.message.senderName.isNotBlank()) {
+                                                viewModel.openPlayerProfile(row.message.senderName)
                                             }
                                         },
                                         onOpenUserProfile = openUserProfileCb,
                                         onCopyMessage = {
-                                            clipboardManager.setText(AnnotatedString(msg.content))
+                                            clipboardManager.setText(AnnotatedString(row.message.content))
                                             coroutineScope.launch {
                                                 snackbarHostState.showSnackbar("Message copied")
                                             }
                                         },
-                                        onToggleBookmark = { viewModel.toggleBookmark(msg) },
+                                        onToggleBookmark = { viewModel.toggleBookmark(row.message) },
                                         onReplyMessage = {
-                                            replyTarget = msg
+                                            replyTargetState.value = row.message
                                             composerFocusRequester.requestFocus()
                                         },
                                         onMentionSender = {
-                                            if (msg.senderName.isNotBlank()) {
-                                                inputValue = insertMentionAtCursor(inputValue, msg.senderName)
+                                            if (row.message.senderName.isNotBlank()) {
+                                                inputValueState.value = insertMentionAtCursor(
+                                                    inputValueState.value,
+                                                    row.message.senderName
+                                                )
                                                 composerFocusRequester.requestFocus()
                                             }
                                         },
                                         onToggleIgnoreSender = {
-                                            viewModel.toggleIgnoreUser(msg.senderName)
+                                            viewModel.toggleIgnoreUser(row.message.senderName)
                                         },
-                                        onSendQueuedNow = { viewModel.sendQueuedMessageNow(msg) },
-                                        onCancelQueued = { viewModel.cancelQueuedMessage(msg) },
+                                        onSendQueuedNow = { viewModel.sendQueuedMessageNow(row.message) },
+                                        onCancelQueued = { viewModel.cancelQueuedMessage(row.message) },
                                         onOpenMatchAnalyzer = onOpenMatchAnalyzer,
                                         onJoinMpLobby = viewModel::joinMpLobbyAndNavigate,
-                                        onRetryFailed = { viewModel.retryFailedMessage(msg) }
+                                        onRetryFailed = { viewModel.retryFailedMessage(row.message) }
                                     )
+                                    }
                                 }
                             }
+
+                            if (hasCachedHistory && firstLiveIndex >= 0) {
+                                item(key = "live_chat_divider", contentType = "live_divider") {
+                                    LiveChatHistoryDivider()
+                                }
+                            }
+
+                            itemsIndexed(
+                                items = liveRows,
+                                key = { _, row -> row.message.id },
+                                contentType = { _, row -> row.contentType }
+                            ) { _, row ->
+                                // See cachedRows block: fade specs disabled to prevent row flash
+                                // on new messages / IME resize re-layout.
+                                Box(modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)) {
+                                ChatMessageRowContent(
+                                    row = row,
+                                    isDm = isDm,
+                                    isBookmarked = row.message.id in state.bookmarkedMessageIds,
+                                    isConnected = state.connectionStatus == ConnectionStatus.ONLINE,
+                                    audioStateFlow = if (row.hasBeatmapEmbed) viewModel.audioState else null,
+                                    resolveBeatmap = resolveBeatmapCb,
+                                    resolveUserProfile = resolveUserProfileCb,
+                                    onToggleAudio = toggleAudioCb,
+                                    onRevealIgnored = {
+                                        revealedIgnoredMessageIds = revealedIgnoredMessageIds + row.message.id
+                                    },
+                                    onImageClick = { previewImageUrl = it },
+                                    onAvatarClick = {
+                                        if (row.message.senderName.isNotBlank()) {
+                                            viewModel.openPlayerProfile(row.message.senderName)
+                                        }
+                                    },
+                                    onOpenUserProfile = openUserProfileCb,
+                                    onCopyMessage = {
+                                        clipboardManager.setText(AnnotatedString(row.message.content))
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Message copied")
+                                        }
+                                    },
+                                    onToggleBookmark = { viewModel.toggleBookmark(row.message) },
+                                    onReplyMessage = {
+                                        replyTargetState.value = row.message
+                                        composerFocusRequester.requestFocus()
+                                    },
+                                    onMentionSender = {
+                                        if (row.message.senderName.isNotBlank()) {
+                                            inputValueState.value = insertMentionAtCursor(
+                                                inputValueState.value,
+                                                row.message.senderName
+                                            )
+                                            composerFocusRequester.requestFocus()
+                                        }
+                                    },
+                                    onToggleIgnoreSender = {
+                                        viewModel.toggleIgnoreUser(row.message.senderName)
+                                    },
+                                    onSendQueuedNow = { viewModel.sendQueuedMessageNow(row.message) },
+                                    onCancelQueued = { viewModel.cancelQueuedMessage(row.message) },
+                                    onOpenMatchAnalyzer = onOpenMatchAnalyzer,
+                                    onJoinMpLobby = viewModel::joinMpLobbyAndNavigate,
+                                    onRetryFailed = { viewModel.retryFailedMessage(row.message) }
+                                )
+                                    }
+                                }
 
                             if (hasCachedHistory && firstLiveIndex == -1) {
                                 item(key = "live_chat_divider_end", contentType = "live_divider") {
@@ -1201,11 +1258,9 @@ fun ChatScreen(
                     }
                 }
 
-                ChatComposerSection(
-                    inputValue = inputValue,
-                    onInputChange = { inputValue = it },
-                    replyTarget = replyTarget,
-                    onClearReply = { replyTarget = null },
+                IsolatedChatComposer(
+                    inputValueState = inputValueState,
+                    replyTargetState = replyTargetState,
                     isMpRoom = activeIsMpRoom,
                     isDm = isDm,
                     usersInChannel = state.usersInChannel,
@@ -1217,31 +1272,256 @@ fun ChatScreen(
                         )
                     },
                     focusRequester = composerFocusRequester,
-                    onSend = {
-                        val raw = inputValue.text.trim()
-                        if (raw.isNotEmpty()) {
-                            val reply = replyTarget
-                            val payload = if (
-                                reply != null &&
-                                !raw.startsWith("/") &&
-                                !raw.startsWith("!") &&
-                                reply.senderName.isNotBlank() &&
-                                !raw.contains(reply.senderName, ignoreCase = true)
-                            ) {
-                                "@${reply.senderName} $raw"
-                            } else {
-                                raw
-                            }
-                            inputValue = TextFieldValue("")
-                            replyTarget = null
-                            stickyBottom = true
-                            viewModel.sendInput(payload)
-                        }
+                    onSendPayload = { payload ->
+                        stickyBottom = true
+                        viewModel.sendInput(payload)
                     }
                 )
             }
         }
     }
+}
+
+@Immutable
+private data class ChatMessageRowModel(
+    val message: ChatMessage,
+    val isOutgoing: Boolean,
+    val canIgnoreSender: Boolean,
+    val isSenderIgnored: Boolean,
+    val isCollapsedIgnored: Boolean,
+    val isGroupStart: Boolean,
+    val contentType: String,
+    val senderColorInfo: ChatUserColorInfo?,
+    val hasBeatmapEmbed: Boolean
+)
+
+private fun buildChatMessageRows(
+    displayMessages: List<ChatMessage>,
+    isDm: Boolean,
+    hasCachedHistory: Boolean,
+    firstLiveIndex: Int,
+    selfUserId: Long,
+    selfUsername: String,
+    selfIrcUsername: String,
+    ignoredUsers: Set<String>,
+    ignoreDisplayMode: String,
+    revealedIgnoredMessageIds: Set<String>,
+    userColors: Map<String, ChatUserColorInfo>
+): List<ChatMessageRowModel> {
+    if (displayMessages.isEmpty()) return emptyList()
+    val rows = ArrayList<ChatMessageRowModel>(displayMessages.size)
+    var prevMsg: ChatMessage? = null
+    var prevOutgoing = false
+    for (index in displayMessages.indices) {
+        val msg = displayMessages[index]
+        val dividerBefore = hasCachedHistory && firstLiveIndex == index
+        val msgOutgoing = msg.isOutgoing || BeatmapUrlParser.isSelfOsuSender(
+            senderName = msg.senderName,
+            senderId = msg.senderId,
+            currentUserId = selfUserId,
+            currentUsername = selfUsername,
+            currentIrcUsername = selfIrcUsername
+        )
+        val normSender = if (msg.senderName.isNotBlank()) {
+            BeatmapUrlParser.normalizeOsuNick(msg.senderName)
+        } else {
+            ""
+        }
+        val canIgnoreSender = !msgOutgoing &&
+            normSender.isNotEmpty() &&
+            normSender != "banchobot" &&
+            normSender != "system"
+        val isSenderIgnored = canIgnoreSender && normSender in ignoredUsers
+        val isCollapsedIgnored = !isDm &&
+            isSenderIgnored &&
+            ignoreDisplayMode == "COLLAPSE" &&
+            msg.id !in revealedIgnoredMessageIds
+        val prev = prevMsg
+        val isGroupStart = dividerBefore || prev == null ||
+            prevOutgoing != msgOutgoing ||
+            !prev.senderName.equals(msg.senderName, ignoreCase = true) ||
+            prev.isAction || msg.isAction ||
+            (msg.timestamp - prev.timestamp) > 120_000L
+        val contentType = when {
+            isCollapsedIgnored -> "ignored_collapsed_msg"
+            msg.isAction -> "action_msg"
+            msg.inlineEmbeds.isNotEmpty() || msg.beatmapUrls.isNotEmpty() || msg.imageUrls.isNotEmpty() -> "embed_msg"
+            msgOutgoing -> "outgoing_msg"
+            else -> "incoming_msg"
+        }
+        val senderColorInfo = if (!isDm && !msgOutgoing && normSender.isNotEmpty()) {
+            userColors[normSender]
+        } else {
+            null
+        }
+        val hasBeatmapEmbed = msg.beatmapUrls.isNotEmpty() ||
+            msg.inlineEmbeds.any { it is ChatInlineEmbed.Beatmap }
+        rows.add(
+            ChatMessageRowModel(
+                message = msg,
+                isOutgoing = msgOutgoing,
+                canIgnoreSender = canIgnoreSender,
+                isSenderIgnored = isSenderIgnored,
+                isCollapsedIgnored = isCollapsedIgnored,
+                isGroupStart = isGroupStart,
+                contentType = contentType,
+                senderColorInfo = senderColorInfo,
+                hasBeatmapEmbed = hasBeatmapEmbed
+            )
+        )
+        prevMsg = msg
+        prevOutgoing = msgOutgoing
+    }
+    return rows
+}
+
+@Composable
+private fun ChatMessageRowContent(
+    row: ChatMessageRowModel,
+    isDm: Boolean,
+    isBookmarked: Boolean,
+    isConnected: Boolean,
+    audioStateFlow: StateFlow<AudioPlaybackState>?,
+    resolveBeatmap: suspend (BeatmapLinkRef) -> Result<BeatmapMetadata>,
+    resolveUserProfile: suspend (Long) -> Result<PlayerProfile>,
+    onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit,
+    onRevealIgnored: () -> Unit,
+    onImageClick: (String) -> Unit,
+    onAvatarClick: () -> Unit,
+    onOpenUserProfile: (PlayerProfile) -> Unit,
+    onCopyMessage: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onReplyMessage: () -> Unit,
+    onMentionSender: () -> Unit,
+    onToggleIgnoreSender: () -> Unit,
+    onSendQueuedNow: () -> Unit,
+    onCancelQueued: () -> Unit,
+    onOpenMatchAnalyzer: (Long) -> Unit,
+    onJoinMpLobby: (Long) -> Unit,
+    onRetryFailed: () -> Unit
+) {
+    if (row.isCollapsedIgnored) {
+        Surface(
+            onClick = onRevealIgnored,
+            shape = RoundedCornerShape(OsuRadius.md),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = osuHairlineBorder(),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = OsuSpacing.xxs)
+        ) {
+            Text(
+                text = "Ignored message from ${row.message.senderName} — tap to reveal",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm)
+            )
+        }
+        return
+    }
+    MessageBubbleItem(
+        message = row.message,
+        effectiveIsOutgoing = row.isOutgoing,
+        senderColorInfo = row.senderColorInfo,
+        isBookmarked = isBookmarked,
+        isSenderIgnored = row.isSenderIgnored,
+        canIgnoreSender = row.canIgnoreSender,
+        isConnected = isConnected,
+        showAvatarColumn = !isDm,
+        showSenderHeader = !row.isOutgoing && !isDm,
+        isGroupStart = row.isGroupStart,
+        audioStateFlow = audioStateFlow,
+        resolveBeatmap = resolveBeatmap,
+        resolveUserProfile = resolveUserProfile,
+        onToggleAudio = onToggleAudio,
+        onImageClick = onImageClick,
+        onAvatarClick = onAvatarClick,
+        onOpenUserProfile = onOpenUserProfile,
+        onCopyMessage = onCopyMessage,
+        onToggleBookmark = onToggleBookmark,
+        onReplyMessage = onReplyMessage,
+        onMentionSender = onMentionSender,
+        onToggleIgnoreSender = onToggleIgnoreSender,
+        onSendQueuedNow = onSendQueuedNow,
+        onCancelQueued = onCancelQueued,
+        onOpenMatchAnalyzer = onOpenMatchAnalyzer,
+        onJoinMpLobby = onJoinMpLobby,
+        onRetryFailed = onRetryFailed
+    )
+}
+
+@Composable
+private fun IsolatedChatComposer(
+    inputValueState: MutableState<TextFieldValue>,
+    replyTargetState: MutableState<ChatMessage?>,
+    isMpRoom: Boolean,
+    isDm: Boolean,
+    usersInChannel: List<String>,
+    isUploadingImage: Boolean,
+    isEmbeddedInTwoPane: Boolean,
+    onPickImage: () -> Unit,
+    focusRequester: FocusRequester,
+    onSendPayload: (String) -> Unit
+) {
+    val inputValue = inputValueState.value
+    val replyTarget = replyTargetState.value
+    ChatComposerSection(
+        inputValue = inputValue,
+        onInputChange = { inputValueState.value = it },
+        replyTarget = replyTarget,
+        onClearReply = { replyTargetState.value = null },
+        isMpRoom = isMpRoom,
+        isDm = isDm,
+        usersInChannel = usersInChannel,
+        isUploadingImage = isUploadingImage,
+        isEmbeddedInTwoPane = isEmbeddedInTwoPane,
+        onPickImage = onPickImage,
+        focusRequester = focusRequester,
+        onSend = {
+            val raw = inputValueState.value.text.trim()
+            if (raw.isNotEmpty()) {
+                val reply = replyTargetState.value
+                val payload = if (
+                    reply != null &&
+                    !raw.startsWith("/") &&
+                    !raw.startsWith("!") &&
+                    reply.senderName.isNotBlank() &&
+                    !raw.contains(reply.senderName, ignoreCase = true)
+                ) {
+                    "@${reply.senderName} $raw"
+                } else {
+                    raw
+                }
+                inputValueState.value = TextFieldValue("")
+                replyTargetState.value = null
+                onSendPayload(payload)
+            }
+        }
+    )
+}
+
+@Composable
+private fun LiveBeatmapPreviewCard(
+    linkRef: BeatmapLinkRef,
+    resolveMetadata: suspend (BeatmapLinkRef) -> Result<BeatmapMetadata>,
+    audioStateFlow: StateFlow<AudioPlaybackState>?,
+    onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit
+) {
+    val audioState = if (audioStateFlow != null) {
+        audioStateFlow.collectAsStateWithLifecycle().value
+    } else {
+        remember { AudioPlaybackState() }
+    }
+    BeatmapPreviewCard(
+        linkRef = linkRef,
+        resolveMetadata = resolveMetadata,
+        audioState = audioState,
+        onToggleAudio = onToggleAudio
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1343,18 +1623,38 @@ private fun ChatTopBar(
                             false -> "Offline"
                             null -> null
                         }
-                        val subtitle = if (!channel?.customAlias.isNullOrBlank()) {
-                            if (presenceSuffix != null) "@$dmTargetName · $presenceSuffix" else "@$dmTargetName"
+                        if (!channel?.customAlias.isNullOrBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                            ) {
+                                Text(
+                                    text = "@$dmTargetName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (presenceSuffix != null) {
+                                    Text(
+                                        text = presenceSuffix,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         } else {
-                            presenceSuffix ?: "Direct message"
+                            Text(
+                                text = presenceSuffix ?: "Direct message",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     } else if (usersCount > 0) {
                         Text(
                             text = "$usersCount online",
@@ -1443,7 +1743,7 @@ private fun ChatTopBar(
                                 text = {
                                     Text(
                                         text = mode.label,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        fontWeight = FontWeight.Medium
                                     )
                                 },
                                 trailingIcon = if (selected) {
@@ -2126,10 +2426,14 @@ private fun ChatComposerSection(
                     .padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm),
                 verticalAlignment = Alignment.Bottom
             ) {
+                val pickInteraction = remember { MutableInteractionSource() }
+                val sendInteraction = remember { MutableInteractionSource() }
                 IconButton(
                     onClick = onPickImage,
                     enabled = !isUploadingImage,
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .osuPressScale(interactionSource = pickInteraction)
                 ) {
                     if (isUploadingImage) {
                         CircularProgressIndicator(
@@ -2152,34 +2456,42 @@ private fun ChatComposerSection(
                     placeholder = { Text("Message, /me, /np, /stats…") },
                     maxLines = 4,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    shape = RoundedCornerShape(OsuRadius.md),
+                    shape = RoundedCornerShape(24.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                        focusedBorderColor = MaterialTheme.colorScheme.primary
+                        unfocusedContainerColor = LocalOsuSurfaces.current.surfaceHigh,
+                        focusedContainerColor = LocalOsuSurfaces.current.surfaceHigh,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedBorderColor = Color.Transparent
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .focusRequester(focusRequester)
                 )
                 Spacer(modifier = Modifier.width(OsuSpacing.sm))
-                FilledIconButton(
-                    onClick = onSend,
-                    enabled = inputValue.text.isNotBlank(),
-                    shape = RoundedCornerShape(OsuRadius.md),
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                        disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    modifier = Modifier.size(48.dp)
+                AnimatedVisibility(
+                    visible = text.isNotBlank(),
+                    enter = scaleIn(
+                        animationSpec = tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut),
+                        initialScale = 0.85f
+                    ) + fadeIn(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut)),
+                    exit = fadeOut(tween(OsuMotion.FastMs, easing = OsuMotion.EaseOut))
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send"
-                    )
+                    FilledIconButton(
+                        onClick = onSend,
+                        shape = OsuRadius.PillShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .osuPressScale(interactionSource = sendInteraction)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Send"
+                        )
+                    }
                 }
             }
         }
@@ -2199,7 +2511,7 @@ private fun MessageBubbleItem(
     showAvatarColumn: Boolean,
     showSenderHeader: Boolean,
     isGroupStart: Boolean,
-    audioState: AudioPlaybackState,
+    audioStateFlow: StateFlow<AudioPlaybackState>?,
     resolveBeatmap: suspend (BeatmapLinkRef) -> Result<BeatmapMetadata>,
     resolveUserProfile: suspend (Long) -> Result<PlayerProfile>,
     onToggleAudio: (beatmapsetId: Long, previewUrl: String) -> Unit,
@@ -2225,19 +2537,20 @@ private fun MessageBubbleItem(
     val isFailed = effectiveIsOutgoing && message.deliveryStatus == DeliveryStatus.FAILED
     val isQueued = effectiveIsOutgoing && message.deliveryStatus == DeliveryStatus.QUEUED
 
+    // Grouped bubble geometry: 18.dp outer corners, tighter 5.dp on the stacked same-sender side.
     val bubbleShape = if (effectiveIsOutgoing) {
         RoundedCornerShape(
-            topStart = OsuRadius.lg,
-            topEnd = if (isGroupStart) OsuRadius.xs else OsuRadius.lg,
-            bottomEnd = OsuRadius.lg,
-            bottomStart = OsuRadius.lg
+            topStart = 18.dp,
+            topEnd = if (isGroupStart) 5.dp else 18.dp,
+            bottomEnd = 18.dp,
+            bottomStart = 18.dp
         )
     } else {
         RoundedCornerShape(
-            topStart = if (isGroupStart) OsuRadius.xs else OsuRadius.lg,
-            topEnd = OsuRadius.lg,
-            bottomEnd = OsuRadius.lg,
-            bottomStart = OsuRadius.lg
+            topStart = if (isGroupStart) 5.dp else 18.dp,
+            topEnd = 18.dp,
+            bottomEnd = 18.dp,
+            bottomStart = 18.dp
         )
     }
 
@@ -2247,10 +2560,11 @@ private fun MessageBubbleItem(
         else -> surfaces.incomingBubble
     }
 
+    // Border only for exceptions (failed / highlighted); default bubbles read as clean tonal surfaces.
     val bubbleBorder: BorderStroke = when {
         isFailed -> BorderStroke(1.dp, StatusError)
         message.isHighlighted -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-        else -> osuHairlineBorder()
+        else -> BorderStroke(0.dp, Color.Transparent)
     }
 
     val contentColor = MaterialTheme.colorScheme.onSurface
@@ -2307,7 +2621,7 @@ private fun MessageBubbleItem(
                             onLongClick = { showActionsMenu = true }
                         )
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.sm)) {
+                    Column(modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = 9.dp)) {
                         if (isGroupStart && showSenderHeader) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2355,8 +2669,34 @@ private fun MessageBubbleItem(
                             Spacer(modifier = Modifier.height(OsuSpacing.xxs))
                         }
 
+                        val bubbleText = if (message.isAction) "* ${message.senderDisplayName} ${message.content}" else message.content
+                        val uriHandler = LocalUriHandler.current
+                        // Crisp hyperlink blue: light blue on dark bubbles, deep blue on light bubbles.
+                        val linkColor = if (isDarkSurface) Color(0xFF64B5F6) else Color(0xFF1565C0)
+                        val linkStyles = TextLinkStyles(style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                        val bubbleAnnotatedText = remember(bubbleText, linkColor, uriHandler) {
+                            buildAnnotatedString {
+                                append(bubbleText)
+                                MessageLinkParser.extractUrls(bubbleText).forEach { span ->
+                                    addLink(
+                                        LinkAnnotation.Url(
+                                            url = span.url,
+                                            styles = linkStyles,
+                                            linkInteractionListener = {
+                                                runCatching { uriHandler.openUri(span.url) }
+                                            }
+                                        ),
+                                        span.start,
+                                        span.end
+                                    )
+                                }
+                            }
+                        }
+                        // Native link handling via LinkAnnotation.linkInteractionListener: tapping a URL
+                        // opens it safely through LocalUriHandler without breaking the bubble's
+                        // combinedClickable long-press/selection/reply.
                         Text(
-                            text = if (message.isAction) "* ${message.senderDisplayName} ${message.content}" else message.content,
+                            text = bubbleAnnotatedText,
                             style = if (message.isAction) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                             color = if (message.isAction) MaterialTheme.colorScheme.onSurfaceVariant else contentColor
                         )
@@ -2390,13 +2730,13 @@ private fun MessageBubbleItem(
                                 )
                                 Spacer(modifier = Modifier.width(OsuSpacing.xs))
                                 Text(
-                                    text = "Not sent · Tap to retry",
+                                    text = "Not sent",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = StatusError
                                 )
                             } else if (isQueued) {
                                 Text(
-                                    text = "Queued · offline",
+                                    text = "Queued",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = surfaces.textMuted,
                                     maxLines = 1,
@@ -2618,10 +2958,10 @@ private fun MessageBubbleItem(
                 message.inlineEmbeds.forEachIndexed { idx, embed ->
                     if (idx > 0) Spacer(modifier = Modifier.height(OsuSpacing.xs))
                     when (embed) {
-                        is ChatInlineEmbed.Beatmap -> BeatmapPreviewCard(
+                        is ChatInlineEmbed.Beatmap -> LiveBeatmapPreviewCard(
                             linkRef = embed.ref,
                             resolveMetadata = resolveBeatmap,
-                            audioState = audioState,
+                            audioStateFlow = audioStateFlow,
                             onToggleAudio = onToggleAudio
                         )
                         is ChatInlineEmbed.User -> UserProfilePreviewCard(
@@ -2640,10 +2980,10 @@ private fun MessageBubbleItem(
                 Spacer(modifier = Modifier.height(OsuSpacing.xs))
                 message.beatmapUrls.forEachIndexed { idx, linkRef ->
                     if (idx > 0) Spacer(modifier = Modifier.height(OsuSpacing.xs))
-                    BeatmapPreviewCard(
+                    LiveBeatmapPreviewCard(
                         linkRef = linkRef,
                         resolveMetadata = resolveBeatmap,
-                        audioState = audioState,
+                        audioStateFlow = audioStateFlow,
                         onToggleAudio = onToggleAudio
                     )
                 }
@@ -2966,13 +3306,16 @@ private fun FullscreenImagePreviewDialog(
                         .padding(OsuSpacing.md),
                     contentAlignment = Alignment.Center
                 ) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
+                    val previewRequest = remember(context, imageUrl) {
+                        ImageRequest.Builder(context)
                             .data(imageUrl.trim())
                             .addHeader("User-Agent", "OsuCompanion/${com.osuchat.app.BuildConfig.VERSION_NAME}")
                             .addHeader("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                             .crossfade(true)
-                            .build(),
+                            .build()
+                    }
+                    AsyncImage(
+                        model = previewRequest,
                         imageLoader = externalImageLoader,
                         contentDescription = "Fullscreen image preview",
                         contentScale = ContentScale.Fit,

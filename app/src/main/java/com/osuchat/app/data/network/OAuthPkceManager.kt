@@ -2,9 +2,11 @@ package com.osuchat.app.data.network
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,8 +35,76 @@ sealed interface OAuthCallbackResult {
     data class Invalid(val reason: String) : OAuthCallbackResult
 }
 
+internal interface PendingOAuthStateStore {
+    fun save(state: String, createdAtMs: Long)
+    fun load(): Pair<String, Long>?
+    fun clear()
+}
+
+private class SharedPrefsPendingOAuthStateStore(
+    private val prefs: SharedPreferences
+) : PendingOAuthStateStore {
+    override fun save(state: String, createdAtMs: Long) {
+        prefs.edit()
+            .putString(KEY_PENDING_STATE, state)
+            .putLong(KEY_PENDING_STATE_CREATED_AT, createdAtMs)
+            .apply()
+    }
+
+    override fun load(): Pair<String, Long>? {
+        val state = prefs.getString(KEY_PENDING_STATE, null)?.trim()
+        val createdAt = prefs.getLong(KEY_PENDING_STATE_CREATED_AT, 0L)
+        if (state.isNullOrEmpty() || createdAt <= 0L) return null
+        return state to createdAt
+    }
+
+    override fun clear() {
+        prefs.edit()
+            .remove(KEY_PENDING_STATE)
+            .remove(KEY_PENDING_STATE_CREATED_AT)
+            .apply()
+    }
+
+    companion object {
+        private const val KEY_PENDING_STATE = "pending_state"
+        private const val KEY_PENDING_STATE_CREATED_AT = "pending_state_created_at_ms"
+    }
+}
+
+internal class InMemoryPendingOAuthStateStore : PendingOAuthStateStore {
+    private var entry: Pair<String, Long>? = null
+
+    @Synchronized
+    override fun save(state: String, createdAtMs: Long) {
+        entry = state to createdAtMs
+    }
+
+    @Synchronized
+    override fun load(): Pair<String, Long>? = entry
+
+    @Synchronized
+    override fun clear() {
+        entry = null
+    }
+}
+
 @Singleton
-class OAuthPkceManager @Inject constructor() {
+class OAuthPkceManager internal constructor(
+    private val pendingStateStore: PendingOAuthStateStore,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    @Inject
+    constructor(
+        @ApplicationContext context: Context
+    ) : this(
+        pendingStateStore = SharedPrefsPendingOAuthStateStore(
+            context.getSharedPreferences(PENDING_STATE_PREFS_NAME, Context.MODE_PRIVATE)
+        )
+    )
+
+    internal constructor() : this(
+        pendingStateStore = InMemoryPendingOAuthStateStore()
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -50,13 +120,60 @@ class OAuthPkceManager @Inject constructor() {
     @Volatile
     private var currentExpectedState: String? = null
 
+    @Volatile
+    private var currentExpectedStateCreatedAtMs: Long = 0L
+
+    private fun persistExpectedState(state: String) {
+        val now = clockMs()
+        synchronized(codeLock) {
+            currentExpectedState = state
+            currentExpectedStateCreatedAtMs = now
+            runCatching { pendingStateStore.save(state, now) }
+        }
+    }
+
+    private fun clearExpectedState() {
+        synchronized(codeLock) {
+            currentExpectedState = null
+            currentExpectedStateCreatedAtMs = 0L
+            runCatching { pendingStateStore.clear() }
+        }
+    }
+
+    private fun resolveActiveExpectedState(): String? {
+        synchronized(codeLock) {
+            var state = currentExpectedState?.trim()?.takeIf { it.isNotEmpty() }
+            var createdAt = currentExpectedStateCreatedAtMs
+            if (state == null || createdAt <= 0L) {
+                val persisted = runCatching { pendingStateStore.load() }.getOrNull()
+                if (persisted != null) {
+                    state = persisted.first.trim().takeIf { it.isNotEmpty() }
+                    createdAt = persisted.second
+                    currentExpectedState = state
+                    currentExpectedStateCreatedAtMs = createdAt
+                }
+            }
+            if (state == null || createdAt <= 0L) {
+                return null
+            }
+            val ageMs = clockMs() - createdAt
+            if (ageMs < 0L || ageMs > PENDING_STATE_TTL_MS) {
+                currentExpectedState = null
+                currentExpectedStateCreatedAtMs = 0L
+                runCatching { pendingStateStore.clear() }
+                return null
+            }
+            return state
+        }
+    }
+
     fun prepareNewLoginAttempt(): String {
         stopLoopbackServer()
         synchronized(codeLock) {
             exchangeInFlight.set(false)
         }
         val state = UUID.randomUUID().toString()
-        currentExpectedState = state
+        persistExpectedState(state)
         return state
     }
 
@@ -65,14 +182,15 @@ class OAuthPkceManager @Inject constructor() {
         synchronized(codeLock) {
             exchangeInFlight.set(false)
         }
-        currentExpectedState = null
+        clearExpectedState()
     }
 
-    fun getCurrentExpectedState(): String? = currentExpectedState
+    fun getCurrentExpectedState(): String? = resolveActiveExpectedState()
 
     fun isExpectedStateValid(callbackState: String?): Boolean {
-        val expected = currentExpectedState
-        return expected.isNullOrBlank() || callbackState?.trim() == expected
+        val expected = resolveActiveExpectedState() ?: return false
+        val actual = callbackState?.trim().orEmpty()
+        return actual.isNotEmpty() && actual == expected
     }
 
     fun tryClaimCodeForExchange(code: String): Boolean {
@@ -82,6 +200,9 @@ class OAuthPkceManager @Inject constructor() {
             if (exchangeInFlight.get()) return false
             if (!consumedCodes.add(clean)) return false
             exchangeInFlight.set(true)
+            currentExpectedState = null
+            currentExpectedStateCreatedAtMs = 0L
+            runCatching { pendingStateStore.clear() }
             return true
         }
     }
@@ -111,16 +232,24 @@ class OAuthPkceManager @Inject constructor() {
         }
     }
 
+    private fun isCallbackCodeAlreadyHandled(code: String): Boolean {
+        val clean = code.trim()
+        if (clean.isEmpty()) return false
+        synchronized(codeLock) {
+            return consumedCodes.contains(clean) || deliveredCallbackCodes.contains(clean)
+        }
+    }
+
     fun buildAuthorizeUrl(
         clientId: String = OAuthConfig.CLIENT_ID,
-        state: String? = currentExpectedState,
+        state: String? = getCurrentExpectedState(),
         redirectUri: String = OAuthConfig.REDIRECT_URI
     ): String {
         val cleanClientId = urlEncode(clientId.trim())
         val encodedRedirectUri = urlEncode(redirectUri.trim())
         val scopeParam = urlEncode(OAuthConfig.SCOPES.joinToString(" "))
         val effectiveState = state?.takeIf { it.isNotBlank() }
-            ?: UUID.randomUUID().toString().also { currentExpectedState = it }
+            ?: UUID.randomUUID().toString().also { persistExpectedState(it) }
         return "${OAuthConfig.AUTHORIZE_URL}?client_id=$cleanClientId" +
             "&redirect_uri=$encodedRedirectUri" +
             "&response_type=code" +
@@ -130,7 +259,7 @@ class OAuthPkceManager @Inject constructor() {
 
     fun buildAuthorizeUri(
         clientId: String = OAuthConfig.CLIENT_ID,
-        state: String? = currentExpectedState,
+        state: String? = getCurrentExpectedState(),
         redirectUri: String = OAuthConfig.REDIRECT_URI
     ): Uri {
         return Uri.parse(buildAuthorizeUrl(clientId, state, redirectUri))
@@ -181,6 +310,11 @@ class OAuthPkceManager @Inject constructor() {
             return OAuthCallbackResult.Error(error = errorParam, message = detail)
         }
 
+        val code = uri.getQueryParameter("code")?.trim()
+        if (!code.isNullOrBlank() && isCallbackCodeAlreadyHandled(code)) {
+            return OAuthCallbackResult.LoopbackAck
+        }
+
         val callbackState = uri.getQueryParameter("state")?.trim()
         if (!isExpectedStateValid(callbackState)) {
             return OAuthCallbackResult.Error(
@@ -189,7 +323,6 @@ class OAuthPkceManager @Inject constructor() {
             )
         }
 
-        val code = uri.getQueryParameter("code")?.trim()
         if (code.isNullOrBlank()) {
             return OAuthCallbackResult.Invalid("Missing authorization code")
         }
@@ -197,11 +330,11 @@ class OAuthPkceManager @Inject constructor() {
     }
 
     fun startLoopbackServer(
-        expectedState: String? = currentExpectedState,
+        expectedState: String? = getCurrentExpectedState(),
         onResult: suspend (Result<String>) -> Unit
     ) {
         stopLoopbackServer()
-        val effectiveExpectedState = expectedState?.takeIf { it.isNotBlank() } ?: currentExpectedState
+        val effectiveExpectedState = expectedState?.takeIf { it.isNotBlank() } ?: getCurrentExpectedState()
 
         val boundSocket = ServerSocket().apply {
             reuseAddress = true
@@ -289,7 +422,9 @@ class OAuthPkceManager @Inject constructor() {
                 return null
             }
 
-            if (!expectedState.isNullOrBlank() && callbackState != expectedState) {
+            if (!isExpectedStateValid(callbackState) ||
+                (!expectedState.isNullOrBlank() && callbackState != expectedState)
+            ) {
                 writeNoContent(sock)
                 return null
             }
@@ -430,6 +565,8 @@ class OAuthPkceManager @Inject constructor() {
 
     companion object {
         private const val TAG = "OAuthLoopback"
+        private const val PENDING_STATE_PREFS_NAME = "oauth_pending_state"
+        internal const val PENDING_STATE_TTL_MS = 10L * 60L * 1000L
         private const val SERVER_TIMEOUT_MS = 300_000
         private const val CLIENT_READ_TIMEOUT_MS = 5_000
     }

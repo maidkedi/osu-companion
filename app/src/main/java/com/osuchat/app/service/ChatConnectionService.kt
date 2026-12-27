@@ -92,6 +92,10 @@ class ChatConnectionService : Service() {
             return START_NOT_STICKY
         }
 
+        if (!foregroundPromoted) {
+            foregroundPromoted = promoteToForeground(ConnectionStatus.CONNECTING, null)
+        }
+
         if (!foregroundPromoted || banchoIrcClient.isExplicitlyDisconnected()) {
             isShuttingDown = true
             notificationCollectorJob?.cancel()
@@ -154,15 +158,18 @@ class ChatConnectionService : Service() {
 
     private fun handleForegroundTimeout() {
         isShuttingDown = true
-        banchoIrcClient.disconnectExplicitly()
-        serviceScope.launch {
-            runCatching { chatRepository.disconnect() }
+        notificationCollectorJob?.cancel()
+        // Disconnect the active socket without marking the user as explicitly disconnected,
+        // so reopening the app can reconnect normally.
+        banchoIrcClient.disconnect()
+        banchoIrcClient.resetExplicitDisconnect()
+        runCatching {
             ServiceCompat.stopForeground(
                 this@ChatConnectionService,
                 ServiceCompat.STOP_FOREGROUND_REMOVE
             )
-            stopSelf()
         }
+        stopSelf()
     }
 
     override fun onDestroy() {

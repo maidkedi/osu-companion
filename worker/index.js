@@ -18,20 +18,30 @@
  */
 
 const OSU_TOKEN_ENDPOINT = "https://osu.ppy.sh/oauth/token";
+const MAX_REQUEST_BODY_BYTES = 16 * 1024;
+const UPSTREAM_TIMEOUT_MS = 15_000;
 const ALLOWED_REDIRECT_URIS = new Set([
   "http://127.0.0.1:42069/callback",
   "osuchat://oauth/callback",
 ]);
 
-function jsonResponse(payload, status = 200) {
+function jsonResponse(payload, status = 200, extraHeaders = null) {
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      if (value != null && String(value).trim().length > 0) {
+        headers[key] = String(value).trim();
+      }
+    }
+  }
   return new Response(JSON.stringify(payload), {
     status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Pragma": "no-cache",
-      "X-Content-Type-Options": "nosniff",
-    },
+    headers,
   });
 }
 
@@ -75,9 +85,37 @@ export default {
       );
     }
 
+    const contentLengthHeader = request.headers.get("Content-Length");
+    if (contentLengthHeader !== null) {
+      const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_REQUEST_BODY_BYTES) {
+        return jsonResponse(
+          { error: "payload_too_large", message: "Request body exceeds 16KB limit." },
+          413
+        );
+      }
+    }
+
+    let rawRequestBody;
+    try {
+      rawRequestBody = await request.text();
+    } catch {
+      return jsonResponse(
+        { error: "invalid_request", message: "Failed to read request body." },
+        400
+      );
+    }
+
+    if (new TextEncoder().encode(rawRequestBody).byteLength > MAX_REQUEST_BODY_BYTES) {
+      return jsonResponse(
+        { error: "payload_too_large", message: "Request body exceeds 16KB limit." },
+        413
+      );
+    }
+
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(rawRequestBody);
     } catch {
       return jsonResponse(
         { error: "invalid_json", message: "Request body must be valid JSON." },
@@ -155,13 +193,23 @@ export default {
           "User-Agent": "osu!",
         },
         body: JSON.stringify(upstreamPayload),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
-    } catch {
+    } catch (err) {
+      const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
       return jsonResponse(
-        { error: "upstream_unreachable", message: "Failed to reach osu.ppy.sh token endpoint." },
-        502
+        {
+          error: isTimeout ? "upstream_timeout" : "upstream_unreachable",
+          message: isTimeout
+            ? "Timed out reaching osu.ppy.sh token endpoint."
+            : "Failed to reach osu.ppy.sh token endpoint.",
+        },
+        isTimeout ? 504 : 502
       );
     }
+
+    const retryAfter = upstreamResponse.headers.get("Retry-After");
+    const extraHeaders = retryAfter ? { "Retry-After": retryAfter } : null;
 
     const rawText = await upstreamResponse.text();
     let parsed;
@@ -173,10 +221,11 @@ export default {
           error: "upstream_invalid_response",
           message: `osu! token endpoint returned HTTP ${upstreamResponse.status}.`,
         },
-        502
+        502,
+        extraHeaders
       );
     }
 
-    return jsonResponse(parsed, upstreamResponse.status);
+    return jsonResponse(parsed, upstreamResponse.status, extraHeaders);
   },
 };

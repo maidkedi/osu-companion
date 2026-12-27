@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.ScaleFactor
@@ -82,6 +83,7 @@ import com.osuchat.app.domain.model.SeasonalBackgroundItem
 import com.osuchat.app.domain.model.WallpaperConfig
 import com.osuchat.app.ui.theme.DarkBackground
 import com.osuchat.app.ui.theme.DarkSurface
+import com.osuchat.app.ui.theme.LightBackground
 import com.osuchat.app.ui.theme.LocalOsuSurfaces
 import com.osuchat.app.ui.theme.OsuRadius
 import com.osuchat.app.ui.theme.OsuSpacing
@@ -97,7 +99,16 @@ data class WallpaperPreset(
     val id: Int,
     val name: String,
     val colors: List<Color>,
-    val accent: Color
+    val accent: Color,
+    val lightColors: List<Color> = colors,
+    val lightAccent: Color = accent
+)
+
+private val PRESET_TRIANGLE_POSITIONS = listOf(
+    Triple(0.18f, 0.22f, 0.13f),
+    Triple(0.76f, 0.34f, 0.18f),
+    Triple(0.32f, 0.66f, 0.15f),
+    Triple(0.82f, 0.80f, 0.11f)
 )
 
 val BUILT_IN_WALLPAPER_PRESETS = listOf(
@@ -105,37 +116,49 @@ val BUILT_IN_WALLPAPER_PRESETS = listOf(
         id = 0,
         name = "Obsidian Pink",
         colors = listOf(DarkBackground),
-        accent = WallpaperPresetColors.ObsidianAccent
+        accent = WallpaperPresetColors.ObsidianAccent,
+        lightColors = listOf(LightBackground),
+        lightAccent = WallpaperPresetColors.ObsidianLightAccent
     ),
     WallpaperPreset(
         id = 1,
         name = "Charcoal Triangles",
         colors = listOf(DarkSurface),
-        accent = WallpaperPresetColors.CharcoalAccent
+        accent = WallpaperPresetColors.CharcoalAccent,
+        lightColors = listOf(WallpaperPresetColors.CharcoalLightBg),
+        lightAccent = WallpaperPresetColors.CharcoalLightAccent
     ),
     WallpaperPreset(
         id = 2,
         name = "Slate Grid",
         colors = listOf(WallpaperPresetColors.SlateBg),
-        accent = WallpaperPresetColors.SlateAccent
+        accent = WallpaperPresetColors.SlateAccent,
+        lightColors = listOf(WallpaperPresetColors.SlateLightBg),
+        lightAccent = WallpaperPresetColors.SlateLightAccent
     ),
     WallpaperPreset(
         id = 3,
         name = "Rose Matte",
         colors = listOf(WallpaperPresetColors.RoseBg),
-        accent = WallpaperPresetColors.RoseAccent
+        accent = WallpaperPresetColors.RoseAccent,
+        lightColors = listOf(WallpaperPresetColors.RoseLightBg),
+        lightAccent = WallpaperPresetColors.RoseLightAccent
     ),
     WallpaperPreset(
         id = 4,
         name = "Steel Rings",
         colors = listOf(WallpaperPresetColors.SteelBg),
-        accent = WallpaperPresetColors.SteelAccent
+        accent = WallpaperPresetColors.SteelAccent,
+        lightColors = listOf(WallpaperPresetColors.SteelLightBg),
+        lightAccent = WallpaperPresetColors.SteelLightAccent
     ),
     WallpaperPreset(
         id = 5,
         name = "Pure Matte",
         colors = listOf(WallpaperPresetColors.PureMatteBg),
-        accent = WallpaperPresetColors.PureMatteAccent
+        accent = WallpaperPresetColors.PureMatteAccent,
+        lightColors = listOf(WallpaperPresetColors.PureMatteLightBg),
+        lightAccent = WallpaperPresetColors.PureMatteLightAccent
     )
 )
 
@@ -183,10 +206,15 @@ fun ChatBackgroundContainer(
     Box(modifier = modifier) {
         var imageLoadFailed by remember(config.customImageUri) { mutableStateOf(false) }
         val safeBlur = config.blurRadiusDp.coerceIn(0f, 24f)
-        val blurModifier = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && safeBlur > 0f) {
-            Modifier.blur(radius = safeBlur.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle)
-        } else {
-            Modifier
+        // Remember the blur modifier so the wallpaper render node is NOT rebuilt on every
+        // recomposition/resize (e.g. IME open/close), which previously re-blurred the whole
+        // wallpaper layer and produced a visible flicker while the keyboard animated.
+        val blurModifier = remember(safeBlur) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && safeBlur > 0f) {
+                Modifier.blur(radius = safeBlur.dp, edgeTreatment = BlurredEdgeTreatment.Rectangle)
+            } else {
+                Modifier
+            }
         }
 
         if (!config.customImageUri.isNullOrBlank() && !imageLoadFailed) {
@@ -220,12 +248,19 @@ fun ChatBackgroundContainer(
             }
         } else {
             val defaultBg = MaterialTheme.colorScheme.background
+            val isLightTheme = defaultBg.luminance() > 0.5f
+            val reusablePath = remember { Path() }
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(blurModifier)
             ) {
-                drawPresetWallpaper(preset, defaultBg)
+                drawPresetWallpaper(
+                    preset = preset,
+                    defaultBackground = defaultBg,
+                    isLightTheme = isLightTheme,
+                    reusablePath = reusablePath
+                )
             }
         }
 
@@ -245,10 +280,19 @@ fun ChatBackgroundContainer(
 
 private fun DrawScope.drawPresetWallpaper(
     preset: WallpaperPreset,
-    defaultBackground: Color = DarkBackground
+    defaultBackground: Color = DarkBackground,
+    isLightTheme: Boolean = false,
+    reusablePath: Path = Path()
 ) {
+    val paletteColors = if (isLightTheme) preset.lightColors else preset.colors
+    val accentColor = if (isLightTheme) preset.lightAccent else preset.accent
+    val bgColor = if (preset.id == 0) {
+        defaultBackground
+    } else {
+        paletteColors.firstOrNull() ?: defaultBackground
+    }
     drawRect(
-        color = if (preset.id == 0) defaultBackground else preset.colors.firstOrNull() ?: defaultBackground,
+        color = bgColor,
         size = size
     )
 
@@ -257,36 +301,29 @@ private fun DrawScope.drawPresetWallpaper(
     when (preset.id) {
         0, 3 -> {
             drawCircle(
-                color = preset.accent.copy(alpha = 0.08f),
+                color = accentColor.copy(alpha = 0.08f),
                 radius = w * 0.36f,
                 center = Offset(w * 0.84f, h * 0.20f),
                 style = Stroke(width = 2.5f)
             )
             drawCircle(
-                color = preset.accent.copy(alpha = 0.08f),
+                color = accentColor.copy(alpha = 0.08f),
                 radius = w * 0.24f,
                 center = Offset(w * 0.16f, h * 0.78f),
                 style = Stroke(width = 2f)
             )
         }
         1 -> {
-            val positions = listOf(
-                Triple(0.18f, 0.22f, 0.13f),
-                Triple(0.76f, 0.34f, 0.18f),
-                Triple(0.32f, 0.66f, 0.15f),
-                Triple(0.82f, 0.80f, 0.11f)
-            )
-            for ((rx, ry, rs) in positions) {
+            for ((rx, ry, rs) in PRESET_TRIANGLE_POSITIONS) {
                 val cx = w * rx
                 val cy = h * ry
                 val r = w * rs
-                val path = Path().apply {
-                    moveTo(cx, cy - r)
-                    lineTo(cx + r * 0.86f, cy + r * 0.5f)
-                    lineTo(cx - r * 0.86f, cy + r * 0.5f)
-                    close()
-                }
-                drawPath(path, color = preset.accent.copy(alpha = 0.09f), style = Stroke(width = 1.5f))
+                reusablePath.reset()
+                reusablePath.moveTo(cx, cy - r)
+                reusablePath.lineTo(cx + r * 0.86f, cy + r * 0.5f)
+                reusablePath.lineTo(cx - r * 0.86f, cy + r * 0.5f)
+                reusablePath.close()
+                drawPath(reusablePath, color = accentColor.copy(alpha = 0.09f), style = Stroke(width = 1.5f))
             }
         }
         2 -> {
@@ -294,7 +331,7 @@ private fun DrawScope.drawPresetWallpaper(
             var x = -h
             while (x < w + h) {
                 drawLine(
-                    color = preset.accent.copy(alpha = 0.07f),
+                    color = accentColor.copy(alpha = 0.07f),
                     start = Offset(x, 0f),
                     end = Offset(x + h * 0.6f, h),
                     strokeWidth = 1.5f
@@ -305,7 +342,7 @@ private fun DrawScope.drawPresetWallpaper(
         4 -> {
             for (i in 1..4) {
                 drawCircle(
-                    color = preset.accent.copy(alpha = 0.06f),
+                    color = accentColor.copy(alpha = 0.06f),
                     radius = w * (0.14f * i),
                     center = Offset(w * 0.5f, h * 0.45f),
                     style = Stroke(width = 1.5f)
@@ -314,7 +351,7 @@ private fun DrawScope.drawPresetWallpaper(
         }
         else -> {
             drawLine(
-                color = preset.accent.copy(alpha = 0.08f),
+                color = accentColor.copy(alpha = 0.08f),
                 start = Offset(0f, h * 0.35f),
                 end = Offset(w, h * 0.35f),
                 strokeWidth = 1f
@@ -596,8 +633,16 @@ fun WallpaperCustomizerPanel(
                                 shape = swatchShape
                             )
                     ) {
+                        val swatchBg = MaterialTheme.colorScheme.background
+                        val isSwatchLight = swatchBg.luminance() > 0.5f
+                        val swatchPath = remember { Path() }
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            drawPresetWallpaper(preset)
+                            drawPresetWallpaper(
+                                preset = preset,
+                                defaultBackground = swatchBg,
+                                isLightTheme = isSwatchLight,
+                                reusablePath = swatchPath
+                            )
                         }
                         if (isSelected) {
                             Icon(

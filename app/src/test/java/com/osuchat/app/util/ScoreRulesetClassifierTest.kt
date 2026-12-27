@@ -136,5 +136,17 @@ class ScoreRulesetClassifierTest {
             isLazer = false
         )
         assertTrue(classicScript.endsWith(", null, false);"))
+
+        val fetchScript = RosuPpEngine.buildFetchCalculateScript(
+            requestId = 9L,
+            modeArg = "osu",
+            modsArg = "HDDT",
+            accuracyPercent = 99.5,
+            nMisses = 1,
+            combo = 450,
+            clockRate = 1.5,
+            isLazer = true
+        )
+        assertEquals("window.calculateRosuFromUrl(9, \"osu\", \"HDDT\", 99.5, 1, 450, 1.5, true);", fetchScript)
     }
 }

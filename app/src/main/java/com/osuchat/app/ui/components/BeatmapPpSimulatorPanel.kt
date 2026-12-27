@@ -1,5 +1,7 @@
 package com.osuchat.app.ui.components
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -274,7 +276,9 @@ fun BeatmapPpSimulatorPanel(
         modifier = modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(OsuSpacing.md),
+            modifier = Modifier
+                .animateContentSize(animationSpec = androidx.compose.animation.core.tween(com.osuchat.app.ui.theme.OsuMotion.ExpandMs, easing = com.osuchat.app.ui.theme.OsuMotion.EaseOut))
+                .padding(OsuSpacing.md),
             verticalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
         ) {
             Row(
@@ -293,9 +297,9 @@ fun BeatmapPpSimulatorPanel(
                     val rulesetLabel = if (isLazer) "Lazer" else "Classic"
                     Text(
                         text = when {
-                            simState.isCalculating -> "Calculating rosu-pp ($rulesetLabel)…"
-                            sim.isExactRosuPp -> "rosu-pp exact · $rulesetLabel"
-                            else -> "Offline estimate · $rulesetLabel"
+                            simState.isCalculating -> "Calculating ($rulesetLabel)…"
+                            sim.isExactRosuPp -> "Exact ($rulesetLabel)"
+                            else -> "Offline estimate ($rulesetLabel)"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (sim.isExactRosuPp && !simState.isCalculating) {
@@ -308,16 +312,23 @@ fun BeatmapPpSimulatorPanel(
                     )
                 }
 
+                val targetPp = sim.estimatedFcPp.takeIf { it.isFinite() }?.toFloat()
+                val animatedPp by animateFloatAsState(
+                    targetValue = targetPp ?: 0f,
+                    animationSpec = com.osuchat.app.ui.theme.OsuMotion.floatSpec(),
+                    label = "simulatedPpValue"
+                )
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = if (safeMisses > 0 || isCustomCombo) "Est. choke" else "Est. FC",
                         style = MaterialTheme.typography.labelSmall,
                         color = surfaces.textMuted
                     )
-                    val estFcValue = sim.estimatedFcPp
-                        .takeIf { it.isFinite() }
-                        ?.let { String.format(Locale.US, "%.2f pp", it) }
-                        ?: "— pp"
+                    val estFcValue = if (targetPp != null) {
+                        String.format(Locale.US, "%.2f pp", animatedPp)
+                    } else {
+                        "— pp"
+                    }
                     Text(
                         text = estFcValue,
                         style = MaterialTheme.typography.headlineSmall.tnum(),
@@ -407,7 +418,7 @@ fun BeatmapPpSimulatorPanel(
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = FontWeight.Medium,
                                 color = if (selected) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
@@ -582,8 +593,7 @@ fun BeatmapPpSimulatorPanel(
                             Surface(
                                 onClick = { onComboChange(null) },
                                 shape = chipShape,
-                                color = surfaces.accentSubtle,
-                                border = osuHairlineBorder()
+                                color = surfaces.accentSubtle
                             ) {
                                 Text(
                                     text = "FC",
@@ -633,13 +643,29 @@ fun BeatmapPpSimulatorPanel(
                     val bpmLabel = if (sim.bpm.isFinite()) "${sim.bpm.roundToInt()} BPM" else "— BPM"
                     val arLabel = if (sim.ar.isFinite()) String.format(Locale.US, "%.1f", sim.ar) else "—"
                     val odLabel = if (sim.od.isFinite()) String.format(Locale.US, "%.1f", sim.od) else "—"
-                    Text(
-                        text = "$bpmLabel · AR $arLabel · OD $odLabel",
-                        style = MaterialTheme.typography.labelSmall.tnum(),
-                        color = surfaces.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                    ) {
+                        Text(
+                            text = bpmLabel,
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = surfaces.textMuted,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "AR $arLabel",
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = surfaces.textMuted,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "OD $odLabel",
+                            style = MaterialTheme.typography.labelSmall.tnum(),
+                            color = surfaces.textMuted,
+                            maxLines = 1
+                        )
+                    }
                 }
                 Spacer(Modifier.size(OsuSpacing.sm))
                 Row(
@@ -650,8 +676,7 @@ fun BeatmapPpSimulatorPanel(
                         Surface(
                             onClick = { onClockRateChange(null) },
                             shape = chipShape,
-                            color = surfaces.accentSubtle,
-                            border = osuHairlineBorder()
+                            color = surfaces.accentSubtle
                         ) {
                             Text(
                                 text = "1.00x",

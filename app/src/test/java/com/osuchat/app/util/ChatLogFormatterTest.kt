@@ -78,6 +78,29 @@ class ChatLogFormatterTest {
     }
 
     @Test
+    fun formatMarkdown_escapesUserSuppliedMarkdownSyntax() {
+        val messages = listOf(
+            ChatMessage(
+                id = "1",
+                channelId = "#osu",
+                senderName = "Bad*User_1",
+                content = "[click](https://evil.example)\n**fake** `code`",
+                timestamp = 1_700_000_000_000L,
+                isOutgoing = false
+            )
+        )
+        val output = ChatLogFormatter.format(
+            channelName = "#osu",
+            channelId = "#osu",
+            messages = messages,
+            format = ChatLogExportFormat.MARKDOWN,
+            exportedAtMillis = 1_700_000_060_000L,
+            zoneId = ZoneOffset.UTC
+        )
+        assertTrue(output.contains("**Bad\\*User\\_1**: \\[click\\](https://evil.example) \\*\\*fake\\*\\* \\`code\\`"))
+    }
+
+    @Test
     fun buildDefaultFilename_sanitizesAndFormatsStamp() {
         val name = ChatLogFormatter.buildDefaultFilename(
             channelName = "#mp_998877",

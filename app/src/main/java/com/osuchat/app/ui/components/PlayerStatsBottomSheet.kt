@@ -3,6 +3,7 @@ package com.osuchat.app.ui.components
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -394,7 +395,6 @@ fun PlayerProfileContent(
                         )
                 )
             }
-            OsuHairlineDivider()
         }
 
         Row(
@@ -422,18 +422,28 @@ fun PlayerProfileContent(
                 )
                 val flag = countryCodeToFlagEmoji(profile.countryCode)
                 val countryLabel = profile.countryName ?: profile.countryCode
-                val statusMeta = buildString {
-                    if (flag.isNotEmpty()) append("$flag ")
-                    if (!countryLabel.isNullOrBlank()) append("$countryLabel · ")
-                    append(if (profile.isOnline) "Online" else "Offline")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)
+                ) {
+                    if (!countryLabel.isNullOrBlank()) {
+                        Text(
+                            text = if (flag.isNotEmpty()) "$flag $countryLabel" else countryLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                    Text(
+                        text = if (profile.isOnline) "Online" else "Offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (profile.isOnline) StatusOnline else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
-                Text(
-                    text = statusMeta,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
                 if (!profile.currentAction.isNullOrBlank()) {
                     Text(
                         text = profile.currentAction,
@@ -468,14 +478,12 @@ fun PlayerProfileContent(
             }
         }
 
-        OsuHairlineDivider()
-
         Column(
             modifier = Modifier.padding(horizontal = OsuSpacing.lg, vertical = OsuSpacing.md),
             verticalArrangement = Arrangement.spacedBy(OsuSpacing.md)
         ) {
             if (onSaveAlias != null && !isSelf) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth().animateContentSize(OsuMotion.sizeSpec())) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -600,7 +608,6 @@ fun PlayerProfileContent(
                         }
                     }
                 }
-                OsuHairlineDivider()
             }
 
             if (onSelectMode != null) {
@@ -640,68 +647,43 @@ fun PlayerProfileContent(
             }
 
             val numFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
-            OsuGroupedContainer(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
-                ) {
-                    OsuStatCell(
-                        label = "Global rank",
-                        value = RankPpMath.sanitizeRank(profile.globalRank)
-                            ?.let { "#${numFmt.format(it)}" } ?: "—",
-                        valueColor = MaterialTheme.colorScheme.primary,
-                        emphasized = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    VerticalDivider(
-                        modifier = Modifier.fillMaxHeight(),
-                        thickness = OsuRadius.hairline,
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    OsuStatCell(
-                        label = "Country rank",
-                        value = RankPpMath.sanitizeRank(profile.countryRank)
-                            ?.let { "#${numFmt.format(it)}" } ?: "—",
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OsuHairlineDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
-                ) {
-                    OsuStatCell(
-                        label = "PP",
-                        value = RankPpMath.sanitizeFiniteNonNegative(profile.pp)
-                            ?.let { "${numFmt.format(it.roundToLong())}pp" } ?: "—",
-                        emphasized = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    VerticalDivider(
-                        modifier = Modifier.fillMaxHeight(),
-                        thickness = OsuRadius.hairline,
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    OsuStatCell(
-                        label = "Accuracy",
-                        value = RankPpMath.sanitizeFiniteNonNegative(profile.accuracy)
-                            ?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—",
-                        modifier = Modifier.weight(1f)
-                    )
-                    VerticalDivider(
-                        modifier = Modifier.fillMaxHeight(),
-                        thickness = OsuRadius.hairline,
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    OsuStatCell(
-                        label = "Playcount",
-                        value = profile.playCount?.takeIf { it >= 0 }
-                            ?.let { numFmt.format(it) } ?: "—",
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)) {
+                ProfileStatTile(
+                    label = "PP",
+                    value = RankPpMath.sanitizeFiniteNonNegative(profile.pp)
+                        ?.let { "${numFmt.format(it.roundToLong())}pp" } ?: "—",
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    emphasized = true,
+                    modifier = Modifier.weight(1.2f)
+                )
+                ProfileStatTile(
+                    label = "Global rank",
+                    value = RankPpMath.sanitizeRank(profile.globalRank)
+                        ?.let { "#${numFmt.format(it)}" } ?: "—",
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    emphasized = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(OsuSpacing.sm)) {
+                ProfileStatTile(
+                    label = "Country rank",
+                    value = RankPpMath.sanitizeRank(profile.countryRank)
+                        ?.let { "#${numFmt.format(it)}" } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileStatTile(
+                    label = "Accuracy",
+                    value = RankPpMath.sanitizeFiniteNonNegative(profile.accuracy)
+                        ?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileStatTile(
+                    label = "Playcount",
+                    value = profile.playCount?.takeIf { it >= 0 }
+                        ?.let { numFmt.format(it) } ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             ProfileHistoryChart(
@@ -2492,6 +2474,51 @@ private fun MedalIconView(
                 contentDescription = null,
                 tint = if (unlocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(size * 0.55f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProfileStatTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+    emphasized: Boolean = false
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = LocalOsuSurfaces.current.surfaceHigh,
+        border = null,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = OsuSpacing.md, vertical = OsuSpacing.md)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = LocalOsuSurfaces.current.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(OsuSpacing.xxs))
+            val base = if (emphasized) {
+                MaterialTheme.typography.headlineSmall
+            } else {
+                MaterialTheme.typography.titleMedium
+            }
+            Text(
+                text = value,
+                style = base.tnum(),
+                fontWeight = FontWeight.SemiBold,
+                color = valueColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

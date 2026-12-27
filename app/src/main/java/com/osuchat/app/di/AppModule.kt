@@ -2,8 +2,6 @@ package com.osuchat.app.di
 
 import android.content.Context
 import androidx.room.Room
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import coil.ImageLoader
 import com.google.android.gms.net.CronetProviderInstaller
 import com.google.gson.Gson
@@ -38,17 +36,16 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.chromium.net.CronetEngine
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import javax.inject.Named
 import javax.inject.Qualifier
 import javax.inject.Singleton
 
@@ -77,16 +74,31 @@ object NetworkAndDatabaseModule {
             }.getOrNull()?.accessToken
         }
 
-        val osuRateLimitMutex = Mutex()
-        var lastOsuRequestAtMillis = 0L
-        suspend fun awaitOsuRequestSlot() {
-            osuRateLimitMutex.withLock {
-                val elapsed = System.currentTimeMillis() - lastOsuRequestAtMillis
-                if (elapsed in 0L until 300L) {
-                    delay(300L - elapsed)
+        val osuRateLimitLock = Any()
+        var nextOsuSlotAtMillis = 0L
+        fun sleepInterruptibly(durationMs: Long, call: okhttp3.Call) {
+            if (durationMs <= 0L) return
+            val deadline = System.currentTimeMillis() + durationMs
+            while (true) {
+                if (call.isCanceled()) throw IOException("Canceled")
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) return
+                try {
+                    Thread.sleep(remaining.coerceAtMost(50L))
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Interrupted while waiting for rate limit slot", ie)
                 }
-                lastOsuRequestAtMillis = System.currentTimeMillis()
             }
+        }
+        fun awaitOsuRequestSlot(call: okhttp3.Call) {
+            val waitMs = synchronized(osuRateLimitLock) {
+                val now = System.currentTimeMillis()
+                val scheduledAt = maxOf(now, nextOsuSlotAtMillis)
+                nextOsuSlotAtMillis = scheduledAt + 300L
+                scheduledAt - now
+            }
+            sleepInterruptibly(waitMs, call)
         }
         val rateLimitInterceptor = Interceptor { chain ->
             val request = chain.request()
@@ -94,15 +106,14 @@ object NetworkAndDatabaseModule {
                 return@Interceptor chain.proceed(request)
             }
 
-            runBlocking { awaitOsuRequestSlot() }
+            val call = chain.call()
+            awaitOsuRequestSlot(call)
             var response = chain.proceed(request)
-            if ((response.code == 429 || response.code == 503) && !chain.call().isCanceled()) {
+            if (response.code == 503 && !call.isCanceled()) {
                 response.close()
-                runBlocking {
-                    delay(1_500L)
-                    awaitOsuRequestSlot()
-                }
-                if (!chain.call().isCanceled()) {
+                sleepInterruptibly(1_500L, call)
+                awaitOsuRequestSlot(call)
+                if (!call.isCanceled()) {
                     response = chain.proceed(request.newBuilder().build())
                 }
             }
@@ -279,13 +290,25 @@ object NetworkAndDatabaseModule {
 
     @Provides
     @Singleton
-    fun provideOsuAuthService(gson: Gson): OsuAuthService {
-        val proxyClient = OkHttpClient.Builder()
+    @Named("lightweight")
+    fun provideLightweightOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    @Provides
+    @Singleton
+    fun provideOsuAuthService(
+        gson: Gson,
+        @Named("lightweight") lightweightClient: OkHttpClient
+    ): OsuAuthService {
+        val proxyClient = lightweightClient.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
             .build()
         return Retrofit.Builder()
             .baseUrl(OAuthConfig.OAUTH_TOKEN_PROXY_URL)
@@ -328,76 +351,6 @@ object NetworkAndDatabaseModule {
             .create(NerinyanApiService::class.java)
     }
 
-    private val MIGRATION_1_2 = object : Migration(1, 2) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS tracked_friends (
-                    normalizedUsername TEXT NOT NULL PRIMARY KEY,
-                    userId INTEGER NOT NULL,
-                    username TEXT NOT NULL,
-                    avatarUrl TEXT NOT NULL,
-                    topScoreIdsCsv TEXT NOT NULL,
-                    lastCheckedAt INTEGER NOT NULL,
-                    addedAt INTEGER NOT NULL
-                )
-                """.trimIndent()
-            )
-        }
-    }
-
-    private val MIGRATION_2_3 = object : Migration(2, 3) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS saved_beatmaps (
-                    beatmapId INTEGER NOT NULL PRIMARY KEY,
-                    beatmapsetId INTEGER NOT NULL,
-                    title TEXT NOT NULL,
-                    artist TEXT NOT NULL,
-                    creator TEXT NOT NULL,
-                    version TEXT NOT NULL,
-                    starRating REAL NOT NULL,
-                    bpm REAL NOT NULL,
-                    mode TEXT NOT NULL,
-                    coverUrl TEXT NOT NULL,
-                    previewAudioUrl TEXT NOT NULL,
-                    savedAt INTEGER NOT NULL
-                )
-                """.trimIndent()
-            )
-        }
-    }
-
-    private val MIGRATION_3_4 = object : Migration(3, 4) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS `index_channels_isJoined_lastMessageTimestamp` ON `channels` (`isJoined`, `lastMessageTimestamp`)"
-            )
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS `index_player_profile_cache_userId` ON `player_profile_cache` (`userId`)"
-            )
-            db.execSQL(
-                "CREATE INDEX IF NOT EXISTS `index_saved_beatmaps_savedAt` ON `saved_beatmaps` (`savedAt`)"
-            )
-            db.execSQL(
-                """
-                UPDATE messages
-                SET channelId = 'dm:' || REPLACE(LOWER(TRIM(SUBSTR(TRIM(channelId), 4))), ' ', '_')
-                WHERE LOWER(TRIM(channelId)) LIKE 'dm\_%' ESCAPE '\'
-                   OR (LOWER(TRIM(channelId)) LIKE 'dm:%' AND channelId != 'dm:' || REPLACE(LOWER(TRIM(SUBSTR(TRIM(channelId), 4))), ' ', '_'))
-                """.trimIndent()
-            )
-            db.execSQL(
-                """
-                UPDATE messages
-                SET channelId = LOWER(TRIM(channelId))
-                WHERE TRIM(channelId) LIKE '#%' AND channelId != LOWER(TRIM(channelId))
-                """.trimIndent()
-            )
-        }
-    }
-
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): OsuChatDatabase {
@@ -405,17 +358,8 @@ object NetworkAndDatabaseModule {
             context,
             OsuChatDatabase::class.java,
             "osu_chat.db"
-        ).addMigrations(
-            MIGRATION_1_2,
-            MIGRATION_2_3,
-            MIGRATION_3_4,
-            OsuChatDatabase.MIGRATION_4_5,
-            OsuChatDatabase.MIGRATION_5_6,
-            OsuChatDatabase.MIGRATION_6_7,
-            OsuChatDatabase.MIGRATION_7_8,
-            OsuChatDatabase.MIGRATION_8_9
         )
-            .fallbackToDestructiveMigration()
+            .addMigrations(*OsuChatDatabase.ALL_MIGRATIONS)
             .build()
     }
 

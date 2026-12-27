@@ -132,6 +132,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -217,11 +218,17 @@ class ChatRepositoryImpl @Inject constructor(
     private val beatmapMemoryCache = LruCache<String, BeatmapMetadata>(128)
     private val inFlightBeatmapLookups = ConcurrentHashMap<String, Deferred<Result<BeatmapMetadata>>>()
     private val inFlightProfileLookups = ConcurrentHashMap<String, Deferred<Result<PlayerProfile>>>()
-    private val beatmapScoresCache = ConcurrentHashMap<String, Pair<Long, List<OsuScoreItem>>>()
-    private val rankingsPageCache = ConcurrentHashMap<String, Pair<Long, List<PlayerProfile>>>()
-    private val userAchievementsCache = ConcurrentHashMap<Long, List<OsuUserMedalUnlock>>()
+    private val beatmapScoresCache = LruCache<String, Pair<Long, List<OsuScoreItem>>>(128)
+    private val rankingsPageCache = LruCache<String, Pair<Long, List<PlayerProfile>>>(64)
+    private val userAchievementsCache = LruCache<Long, List<OsuUserMedalUnlock>>(128)
     private val userRankHistoryCache = ConcurrentHashMap<String, List<Int>>()
     private val matchSeriesStates = MutableStateFlow<Map<String, MatchSeriesState>>(emptyMap())
+    private val cachedSettings = MutableStateFlow<AppSettings?>(null)
+    @Volatile
+    private var lastConnectRequestedChannels: Set<String> = emptySet()
+    private val onlineNicksRecomputeLock = Any()
+    private var onlineNicksRecomputeJob: Job? = null
+    private val inFlightAvatarLookups = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var newsFeedCache: Pair<Long, NewsAndSpotlightsFeed>? = null
     @Volatile
@@ -522,6 +529,9 @@ class ChatRepositoryImpl @Inject constructor(
         .flowOn(Dispatchers.IO)
 
     init {
+        scope.launch {
+            prefs.settingsFlow.collect { cachedSettings.value = it }
+        }
         observeIrcClientStatusAndEvents()
         observeApiPollerEvents()
         observeNetworkTransitions()
@@ -568,7 +578,7 @@ class ChatRepositoryImpl @Inject constructor(
         scope.launch {
             combine(
                 prefs.settingsFlow
-                    .map { it.trackedAlertsEnabled to it.trackedAlertsIntervalMinutes }
+                    .map { (it.trackedAlertsEnabled && it.authMode == AuthMode.OAUTH_V2) to it.trackedAlertsIntervalMinutes }
                     .distinctUntilChanged(),
                 trackedFriendNorms
                     .map { it.isNotEmpty() }
@@ -1289,6 +1299,7 @@ class ChatRepositoryImpl @Inject constructor(
         if (existingPass.isNotBlank()) {
             val currentSettings = prefs.settingsFlow.first()
             val initialJoin = resolveAutoJoinPublicChannels(currentSettings)
+            recordConnectRequestedChannels(initialJoin)
             val ircResult = ircClient.connectAndVerify(safeUsername, existingPass, initialJoin)
             if (ircResult.isSuccess) {
                 prefs.saveIrcCredentialsForOAuth(safeUsername, existingPass)
@@ -1370,6 +1381,7 @@ class ChatRepositoryImpl @Inject constructor(
         _connectionError.value = null
 
         val initialJoin = resolveAutoJoinPublicChannels(currentSettings)
+        recordConnectRequestedChannels(initialJoin)
         val result = ircClient.connectAndVerify(cleanUser, cleanPass, initialJoin)
         if (result.isSuccess) {
             prefs.saveIrcCredentialsForOAuth(cleanUser, cleanPass)
@@ -1403,6 +1415,7 @@ class ChatRepositoryImpl @Inject constructor(
 
         val currentSettings = prefs.settingsFlow.first()
         val initialJoin = resolveAutoJoinPublicChannels(currentSettings)
+        recordConnectRequestedChannels(initialJoin)
         val result = ircClient.connectAndVerify(cleanUser, cleanPass, initialJoin)
         if (result.isSuccess) {
             prefs.saveIrcSession(cleanUser, cleanPass)
@@ -1454,12 +1467,14 @@ class ChatRepositoryImpl @Inject constructor(
                 ensureDefaultIrcChannels(current)
                 val joined = resolveConnectChannelList(current)
                 val nick = current.username.ifBlank { creds.username }
+                recordConnectRequestedChannels(joined)
                 ircClient.startBackgroundReconnect(nick, creds.password, joined)
             }
             AuthMode.IRC -> {
                 val creds = prefs.getIrcCredentials() ?: return@withContext
                 ensureDefaultIrcChannels(current)
                 val joined = resolveConnectChannelList(current)
+                recordConnectRequestedChannels(joined)
                 ircClient.startBackgroundReconnect(creds.username, creds.password, joined)
             }
             AuthMode.NONE -> {
@@ -2417,6 +2432,12 @@ class ChatRepositoryImpl @Inject constructor(
         val channel = channelDao.getChannelById(normId) ?: return@withContext Result.success(Unit)
         if (channel.type == ChannelType.PUBLIC.name) {
             ircClient.partChannel(channel.name)
+            val lowerName = channel.name.lowercase(Locale.ROOT)
+            channelUsersState.remove(normId)
+            channelUsersState.remove(lowerName)
+            ircNamesAccum.remove(normId)
+            ircNamesAccum.remove(lowerName)
+            recomputeOnlineIrcNicks()
         }
         channelDao.setChannelJoined(normId, false)
         Result.success(Unit)
@@ -3249,7 +3270,6 @@ class ChatRepositoryImpl @Inject constructor(
             return@withContext Result.success(domain)
         }
 
-        var createdDeferred: Deferred<Result<PlayerProfile>>? = null
         val deferred = inFlightProfileLookups[modeCacheKey] ?: run {
             val newDeferred = scope.async {
                 fetchPlayerProfileFromNetwork(
@@ -3268,15 +3288,13 @@ class ChatRepositoryImpl @Inject constructor(
                 newDeferred.cancel()
                 existing
             } else {
-                createdDeferred = newDeferred
+                newDeferred.invokeOnCompletion {
+                    inFlightProfileLookups.remove(modeCacheKey, newDeferred)
+                }
                 newDeferred
             }
         }
-        return@withContext try {
-            deferred.await()
-        } finally {
-            createdDeferred?.let { inFlightProfileLookups.remove(modeCacheKey, it) }
-        }
+        return@withContext deferred.await()
     }
 
     private suspend fun fetchPlayerProfileFromNetwork(
@@ -3535,7 +3553,6 @@ class ChatRepositoryImpl @Inject constructor(
                 return@withContext Result.success(domain)
             }
 
-            var createdDeferred: Deferred<Result<BeatmapMetadata>>? = null
             val deferred = inFlightBeatmapLookups[key] ?: run {
                 val newDeferred = scope.async {
                     fetchBeatmapMetadataFromNetwork(key, linkRef)
@@ -3545,15 +3562,13 @@ class ChatRepositoryImpl @Inject constructor(
                     newDeferred.cancel()
                     existing
                 } else {
-                    createdDeferred = newDeferred
+                    newDeferred.invokeOnCompletion {
+                        inFlightBeatmapLookups.remove(key, newDeferred)
+                    }
                     newDeferred
                 }
             }
-            return@withContext try {
-                deferred.await()
-            } finally {
-                createdDeferred?.let { inFlightBeatmapLookups.remove(key, it) }
-            }
+            return@withContext deferred.await()
         }
 
     private suspend fun fetchBeatmapMetadataFromNetwork(
@@ -3633,7 +3648,9 @@ class ChatRepositoryImpl @Inject constructor(
             val creds = prefs.getIrcCredentials()
             if (creds != null && creds.password.isNotBlank()) {
                 val nick = currentSettings.username.ifBlank { creds.username }
-                ircClient.connectAndVerify(nick, creds.password, resolveAutoJoinPublicChannels(currentSettings))
+                val initialJoin = resolveAutoJoinPublicChannels(currentSettings)
+                recordConnectRequestedChannels(initialJoin)
+                ircClient.connectAndVerify(nick, creds.password, initialJoin)
             } else {
                 reconnectIfAuthenticated()
             }
@@ -3843,10 +3860,12 @@ class ChatRepositoryImpl @Inject constructor(
             val creds = prefs.getIrcCredentials()
             if (creds != null && creds.password.isNotBlank()) {
                 val nick = currentSettings.username.ifBlank { creds.username }
+                val initialJoin = (resolveAutoJoinPublicChannels(currentSettings) + mpName).distinctBy { it.lowercase() }
+                recordConnectRequestedChannels(initialJoin)
                 ircClient.connectAndVerify(
                     nick,
                     creds.password,
-                    (resolveAutoJoinPublicChannels(currentSettings) + mpName).distinctBy { it.lowercase() }
+                    initialJoin
                 )
             }
         }
@@ -3882,8 +3901,8 @@ class ChatRepositoryImpl @Inject constructor(
 
     override suspend fun fetchMatchHistory(matchId: Long): Result<MpMatchHistory> = withContext(Dispatchers.IO) {
         return@withContext runCatching {
-            val res = apiPoller.withBearerRetry("Sign in with osu! OAuth to load match history") {
-                val response = apiService.getMatch(matchId = matchId)
+            val res = apiPoller.withBearerRetry("Sign in with osu! OAuth to load match history") { bearer ->
+                val response = apiService.getMatch(bearer, matchId = matchId)
                 if (response.code() == 401 || response.code() == 429) {
                     throw HttpException(response)
                 }
@@ -3967,8 +3986,9 @@ class ChatRepositoryImpl @Inject constructor(
                 val mergedEvents = LinkedHashMap<Long, OsuMatchEventDto>()
 
                 for (page in 0 until 6) {
-                    val body = apiPoller.withBearerRetry("Sign in with osu! OAuth to analyze match") {
+                    val body = apiPoller.withBearerRetry("Sign in with osu! OAuth to analyze match") { bearer ->
                         val response = apiService.getMatch(
+                            bearer,
                             matchId = matchId,
                             before = beforeCursor,
                             limit = 100
@@ -4392,7 +4412,7 @@ class ChatRepositoryImpl @Inject constructor(
                             abortAll = true
                             break
                         }
-                        if (requestCount > 0) delay(350L)
+                        if (requestCount > 0) delay(500L)
                         requestCount++
 
                         var workingConfig = originalConfig
@@ -4484,6 +4504,7 @@ class ChatRepositoryImpl @Inject constructor(
                         }
 
                         if (milestoneEval.updatedConfig.isTopPlaysEnabled()) {
+                            if (needsProfileMetrics) delay(500L)
                             val effectiveLimit = TrackedPlayerAlertEngine.effectiveTopPlayLimit(
                                 milestoneEval.updatedConfig,
                                 settings.defaultTrackedTopPlayLimit
@@ -4681,6 +4702,7 @@ class ChatRepositoryImpl @Inject constructor(
             checkTrackedFriendsTopPlays(forceNotifyLatest = false)
             val configsMap = prefs.getTrackedAlertConfigs()
             val apiFriendsById = _apiFriends.value.associateBy { it.id }
+            var feedRequestCount = 0
             for (friend in ppTracked) {
                 if (apiPoller.isRateLimited()) break
                 val apiFriend = apiFriendsById[friend.userId]
@@ -4690,6 +4712,8 @@ class ChatRepositoryImpl @Inject constructor(
                     configsMap = configsMap
                 )
                 if (activeModes.none { (_, cfg) -> cfg.isTopPlaysEnabled() }) continue
+                if (feedRequestCount > 0) delay(500L)
+                feedRequestCount++
                 val recentScores = runCatching {
                     apiPoller.withBearerRetry("Sign in with osu! OAuth to load scores") { bearer ->
                         apiService.getUserScores(bearer, friend.userId, "recent", includeFails = 0, limit = 5)
@@ -4704,8 +4728,11 @@ class ChatRepositoryImpl @Inject constructor(
                 .filter { it.id > 0L && !it.username.isNullOrBlank() }
                 .sortedByDescending { it.isOnline == true }
                 .take(5)
+            var sampleRequestCount = 0
             for (dto in sampleFriends) {
                 if (apiPoller.isRateLimited()) break
+                if (sampleRequestCount > 0) delay(500L)
+                sampleRequestCount++
                 val uname = dto.username?.trim().orEmpty()
                 val avatar = dto.avatarUrl ?: "https://a.ppy.sh/${dto.id}"
                 val scores = runCatching {
@@ -4937,7 +4964,7 @@ class ChatRepositoryImpl @Inject constructor(
         val requestedMode = mode?.trim()?.lowercase()?.takeIf { it in VALID_OSU_MODES }
         val cacheKey = "$beatmapId:${requestedMode ?: "default"}"
         val now = System.currentTimeMillis()
-        beatmapScoresCache[cacheKey]?.let { (cachedAt, cachedScores) ->
+        beatmapScoresCache.get(cacheKey)?.let { (cachedAt, cachedScores) ->
             if ((now - cachedAt) < 60_000L) {
                 return@withContext Result.success(cachedScores)
             }
@@ -4954,7 +4981,7 @@ class ChatRepositoryImpl @Inject constructor(
             val scores = response.scores.orEmpty()
                 .take(50)
                 .map { it.toDomain(it.user?.username?.takeIf { u -> u.isNotBlank() } ?: "Player") }
-            beatmapScoresCache[cacheKey] = System.currentTimeMillis() to scores
+            beatmapScoresCache.put(cacheKey, System.currentTimeMillis() to scores)
             scores
         }
     }
@@ -5045,7 +5072,7 @@ class ChatRepositoryImpl @Inject constructor(
             val safePage = page.coerceIn(1, 200)
             val cacheKey = "$safeMode:$safePage"
             val now = System.currentTimeMillis()
-            rankingsPageCache[cacheKey]?.let { (ts, cached) ->
+            rankingsPageCache.get(cacheKey)?.let { (ts, cached) ->
                 if ((now - ts) < 300_000L && cached.isNotEmpty()) {
                     return@withContext Result.success(cached)
                 }
@@ -5063,7 +5090,7 @@ class ChatRepositoryImpl @Inject constructor(
                 }
                 val mapped = mapRankingEntries(res.ranking.orEmpty(), safeMode)
                 if (mapped.isNotEmpty()) {
-                    rankingsPageCache[cacheKey] = System.currentTimeMillis() to mapped
+                    rankingsPageCache.put(cacheKey, System.currentTimeMillis() to mapped)
                 }
                 mapped
             }
@@ -5523,8 +5550,8 @@ class ChatRepositoryImpl @Inject constructor(
         withContext(Dispatchers.IO) {
             runCatching {
                 val cleanUrl = imageUrl.trim()
-                require(cleanUrl.startsWith("https://", ignoreCase = true) || cleanUrl.startsWith("http://", ignoreCase = true)) {
-                    "Invalid wallpaper URL"
+                require(cleanUrl.startsWith("https://", ignoreCase = true)) {
+                    "Wallpaper URL must use HTTPS"
                 }
                 val dir = File(context.filesDir, "wallpapers").apply { mkdirs() }
                 val hashPrefix = "seasonal_${cleanUrl.hashCode().toUInt().toString(16)}"
@@ -5540,20 +5567,38 @@ class ChatRepositoryImpl @Inject constructor(
                             throw IllegalStateException("Failed to download wallpaper (HTTP ${resp.code})")
                         }
                         val body = resp.body ?: throw IllegalStateException("Empty wallpaper response")
+                        val declaredLength = body.contentLength()
+                        if (declaredLength > MAX_WALLPAPER_DOWNLOAD_BYTES) {
+                            throw IllegalStateException("Wallpaper exceeds maximum allowed size")
+                        }
                         val tmp = File(dir, "$hashPrefix.$ext.tmp")
-                        body.byteStream().use { input ->
-                            tmp.outputStream().use { output ->
-                                input.copyTo(output)
+                        try {
+                            var totalRead = 0L
+                            body.byteStream().use { input ->
+                                tmp.outputStream().use { output ->
+                                    val buffer = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read < 0) break
+                                        totalRead += read
+                                        if (totalRead > MAX_WALLPAPER_DOWNLOAD_BYTES) {
+                                            throw IllegalStateException("Wallpaper exceeds maximum allowed size")
+                                        }
+                                        output.write(buffer, 0, read)
+                                    }
+                                }
                             }
-                        }
-                        if (tmp.length() == 0L) {
-                            tmp.delete()
-                            throw IllegalStateException("Downloaded wallpaper is empty")
-                        }
-                        if (dest.exists()) dest.delete()
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
+                            if (tmp.length() == 0L) {
+                                throw IllegalStateException("Downloaded wallpaper is empty")
+                            }
+                            if (dest.exists()) dest.delete()
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                        } catch (t: Throwable) {
+                            runCatching { tmp.delete() }
+                            throw t
                         }
                     }
                 }
@@ -5687,10 +5732,10 @@ class ChatRepositoryImpl @Inject constructor(
     }
 
     private suspend fun handleIrcEvent(event: IrcEvent) {
-        val currentSettings = prefs.settingsFlow.first()
+        val currentSettings = currentSettingsSnapshot()
         when (event) {
             is IrcEvent.PrivMsg -> {
-                _seenOnlineSenders.add(BeatmapUrlParser.normalizeUsername(event.sender))
+                addSeenOnlineSender(BeatmapUrlParser.normalizeUsername(event.sender))
                 recomputeOnlineIrcNicks()
 
                 if (event.sender.equals("BanchoBot", ignoreCase = true)) {
@@ -5794,22 +5839,41 @@ class ChatRepositoryImpl @Inject constructor(
                 )
                 messageDao.upsertMessage(msgEntity)
 
-                if (senderAvatar == null) {
-                    scope.launch {
-                        val profile = getPlayerProfile(event.sender).getOrNull() ?: return@launch
-                        if (profile.avatarUrl.isNotBlank()) {
-                            messageDao.upsertMessage(
-                                msgEntity.copy(
-                                    senderAvatarUrl = profile.avatarUrl,
-                                    senderId = profile.userId
-                                )
-                            )
-                            if (!isPublic && !isSelf) {
-                                channelDao.updateDirectChannelMeta(
-                                    channelId = channelId,
-                                    avatarUrl = profile.avatarUrl,
-                                    userId = profile.userId
-                                )
+                if (senderAvatar == null && !isSelf) {
+                    val normSender = BeatmapUrlParser.normalizeOsuNick(event.sender)
+                    val recentlyFailed = failedColorLookupAt[normSender]?.let {
+                        (System.currentTimeMillis() - it) < 10L * 60L * 1000L
+                    } == true
+                    val shouldFetch = normSender.isNotBlank() &&
+                        normSender != "banchobot" &&
+                        normSender != "system" &&
+                        !recentlyFailed &&
+                        !apiPoller.isRateLimited() &&
+                        inFlightAvatarLookups.add(normSender)
+                    if (shouldFetch) {
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                colorLookupSemaphore.withPermit {
+                                    if (apiPoller.isRateLimited()) return@withPermit
+                                    val profile = getPlayerProfile(event.sender).getOrNull() ?: return@withPermit
+                                    if (profile.avatarUrl.isNotBlank()) {
+                                        messageDao.upsertMessage(
+                                            msgEntity.copy(
+                                                senderAvatarUrl = profile.avatarUrl,
+                                                senderId = profile.userId
+                                            )
+                                        )
+                                        if (!isPublic) {
+                                            channelDao.updateDirectChannelMeta(
+                                                channelId = channelId,
+                                                avatarUrl = profile.avatarUrl,
+                                                userId = profile.userId
+                                            )
+                                        }
+                                    }
+                                }
+                            } finally {
+                                inFlightAvatarLookups.remove(normSender)
                             }
                         }
                     }
@@ -5873,7 +5937,7 @@ class ChatRepositoryImpl @Inject constructor(
                     }
                 }
                 if (_seenOnlineSenders.remove(oldNorm) && newNorm.isNotBlank()) {
-                    _seenOnlineSenders.add(newNorm)
+                    addSeenOnlineSender(newNorm)
                 }
                 recomputeOnlineIrcNicks()
             }
@@ -5896,7 +5960,9 @@ class ChatRepositoryImpl @Inject constructor(
                 _connectionError.value = null
                 _sessionConnectedAt.value = System.currentTimeMillis()
                 ensureDefaultIrcChannels(currentSettings)
+                val alreadyQueued = lastConnectRequestedChannels
                 resolveConnectChannelList(currentSettings)
+                    .filter { ch -> ch.trim().lowercase(Locale.ROOT) !in alreadyQueued }
                     .forEach { ch -> ircClient.joinChannel(ch) }
                 scope.launch { flushQueuedMessages() }
             }
@@ -6142,16 +6208,19 @@ class ChatRepositoryImpl @Inject constructor(
         val safeUsername = dto.username?.takeIf { it.isNotBlank() } ?: "User ${dto.id}"
         val norm = BeatmapUrlParser.normalizeUsername(safeUsername)
         if (dto.id > 0L && !dto.userAchievements.isNullOrEmpty()) {
-            userAchievementsCache[dto.id] = dto.userAchievements.mapNotNull { ach ->
-                if (ach.achievementId > 0) {
-                    OsuUserMedalUnlock(
-                        achievementId = ach.achievementId,
-                        achievedAt = ach.achievedAt.orEmpty()
-                    )
-                } else {
-                    null
+            userAchievementsCache.put(
+                dto.id,
+                dto.userAchievements.mapNotNull { ach ->
+                    if (ach.achievementId > 0) {
+                        OsuUserMedalUnlock(
+                            achievementId = ach.achievementId,
+                            achievedAt = ach.achievedAt.orEmpty()
+                        )
+                    } else {
+                        null
+                    }
                 }
-            }
+            )
         }
         val histMode = dto.rankHistory?.mode?.trim()?.lowercase(Locale.US)?.takeIf { it in VALID_OSU_MODES }
             ?: dto.playmode?.trim()?.lowercase(Locale.US)?.takeIf { it in VALID_OSU_MODES }
@@ -6250,9 +6319,8 @@ class ChatRepositoryImpl @Inject constructor(
         }
 
         val recentDbMatch = runCatching {
-            messageDao.getAllMessagesForChannel(channelId)
-                .takeLast(10)
-                .lastOrNull { row ->
+            messageDao.getRecentMessagesDesc(channelId, 10)
+                .firstOrNull { row ->
                     row.id.startsWith("local_") &&
                         row.isOutgoing &&
                         row.content.trim() == clean &&
@@ -6281,11 +6349,19 @@ class ChatRepositoryImpl @Inject constructor(
             isSupporter = isSupporter
         )
         _chatUserColors.update { current ->
-            val updated = current.toMutableMap()
+            val updated = LinkedHashMap<String, ChatUserColorInfo>(current.size + 2)
+            updated.putAll(current)
             updated[norm] = info
             val normAlias = aliasKey?.let(BeatmapUrlParser::normalizeOsuNick).orEmpty()
             if (normAlias.isNotBlank() && normAlias != norm) {
                 updated[normAlias] = info
+            }
+            if (updated.size > MAX_CHAT_USER_COLORS) {
+                val iter = updated.entries.iterator()
+                while (updated.size > MAX_CHAT_USER_COLORS && iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
             }
             updated
         }
@@ -6337,7 +6413,7 @@ class ChatRepositoryImpl @Inject constructor(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {
-                    failedColorLookupAt[norm] = System.currentTimeMillis()
+                    recordFailedColorLookup(norm)
                 } finally {
                     inFlightColorLookups.remove(norm)
                 }
@@ -6453,7 +6529,7 @@ class ChatRepositoryImpl @Inject constructor(
             notifyOnline = notifyOnline,
             friendStatus = friendStatus,
             mode = mode,
-            userAchievements = userAchievementsCache[userId].orEmpty(),
+            userAchievements = userAchievementsCache.get(userId).orEmpty(),
             rankHistory = userRankHistoryCache["$userId:$cleanMode"].orEmpty()
         )
     }
@@ -6486,7 +6562,7 @@ class ChatRepositoryImpl @Inject constructor(
             notifyOnline = notifyOnline,
             friendStatus = friendStatus,
             mode = cleanMode,
-            userAchievements = userAchievementsCache[userId].orEmpty(),
+            userAchievements = userAchievementsCache.get(userId).orEmpty(),
             rankHistory = userRankHistoryCache["$userId:$cleanMode"].orEmpty()
         )
     }
@@ -6531,10 +6607,10 @@ class ChatRepositoryImpl @Inject constructor(
                     null
                 }
             }
-            if (id > 0L) userAchievementsCache[id] = list
+            if (id > 0L) userAchievementsCache.put(id, list)
             list
         } else {
-            userAchievementsCache[id].orEmpty()
+            userAchievementsCache.get(id).orEmpty()
         }
         val cleanMode = mode.trim().lowercase(Locale.US).takeIf { it in VALID_OSU_MODES } ?: "osu"
         val mappedRankHistory = if (!rankHistory?.data.isNullOrEmpty()) {
@@ -6787,7 +6863,58 @@ class ChatRepositoryImpl @Inject constructor(
         }
     }
 
+    private suspend fun currentSettingsSnapshot(): AppSettings {
+        return cachedSettings.value ?: prefs.settingsFlow.first().also { cachedSettings.value = it }
+    }
+
+    private fun recordConnectRequestedChannels(channels: Collection<String>) {
+        lastConnectRequestedChannels = channels
+            .mapNotNull { ch -> ch.trim().lowercase(Locale.ROOT).takeIf { it.startsWith("#") } }
+            .toSet()
+    }
+
+    private fun addSeenOnlineSender(normUsername: String) {
+        if (normUsername.isBlank()) return
+        if (_seenOnlineSenders.size >= MAX_SEEN_ONLINE_SENDERS) {
+            val iter = _seenOnlineSenders.iterator()
+            var removed = 0
+            while (iter.hasNext() && removed < 256) {
+                iter.next()
+                iter.remove()
+                removed++
+            }
+        }
+        _seenOnlineSenders.add(normUsername)
+    }
+
+    private fun recordFailedColorLookup(norm: String) {
+        val now = System.currentTimeMillis()
+        if (failedColorLookupAt.size >= MAX_FAILED_COLOR_LOOKUPS) {
+            failedColorLookupAt.entries.removeIf { (now - it.value) >= 10L * 60L * 1000L }
+            if (failedColorLookupAt.size >= MAX_FAILED_COLOR_LOOKUPS) {
+                val iter = failedColorLookupAt.entries.iterator()
+                var removed = 0
+                while (iter.hasNext() && removed < 256) {
+                    iter.next()
+                    iter.remove()
+                    removed++
+                }
+            }
+        }
+        failedColorLookupAt[norm] = now
+    }
+
     private fun recomputeOnlineIrcNicks() {
+        synchronized(onlineNicksRecomputeLock) {
+            if (onlineNicksRecomputeJob?.isActive == true) return
+            onlineNicksRecomputeJob = scope.launch {
+                delay(1_000L)
+                performRecomputeOnlineIrcNicks()
+            }
+        }
+    }
+
+    private fun performRecomputeOnlineIrcNicks() {
         val online = HashSet<String>(_seenOnlineSenders.size + 64)
         online.addAll(_seenOnlineSenders)
         channelUsersState.values.forEach { flow ->
@@ -6814,6 +6941,10 @@ class ChatRepositoryImpl @Inject constructor(
 
     companion object {
         private const val FRIEND_ONLINE_ALERT_COOLDOWN_MS = 15 * 60_000L
+        private const val MAX_CHAT_USER_COLORS = 2000
+        private const val MAX_FAILED_COLOR_LOOKUPS = 2000
+        private const val MAX_SEEN_ONLINE_SENDERS = 2000
+        private const val MAX_WALLPAPER_DOWNLOAD_BYTES = 15L * 1024L * 1024L
         private val DEFAULT_PUBLIC_CHANNELS = listOf("#osu", "#lobby", "#announce")
         private val VALID_OSU_MODES = setOf("osu", "taiko", "fruits", "mania")
         private val HTML_STRIP_BLOCK_REGEX = Regex(
